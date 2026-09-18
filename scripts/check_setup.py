@@ -87,7 +87,11 @@ else:
         else:
             good(f"{nm_} metal elements ({100*nm_/len(EToV):.1f}%)")
     except Exception as e:
+        import traceback
         bad(f"mesh read: {e}")
+        print("        --- traceback ---")
+        for ln in traceback.format_exc().splitlines()[-6:]:
+            print("        " + ln)
 
 print("\n" + ("ALL CHECKS PASSED" if ok else "SOME CHECKS FAILED"))
 sys.exit(0 if ok else 1)

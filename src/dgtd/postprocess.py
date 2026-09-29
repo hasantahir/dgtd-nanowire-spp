@@ -17,7 +17,7 @@ c    = 299.792458
 
 
 def make_frames(outdir, zoom=0.35, nx=700, nz=320, t_center_fs=2.0,
-                dyn_range=3.0, fixed_vmax=None):
+                dyn_range=3.0, fixed_vmax=None, floor_margin=0.5):
     """
     Frames on the y~0 slice.
 
@@ -36,36 +36,53 @@ def make_frames(outdir, zoom=0.35, nx=700, nz=320, t_center_fs=2.0,
     print(f"{len(files)} snapshots; {xs.size} slice nodes")
     os.makedirs(os.path.join(outdir, "frames"), exist_ok=True)
 
-    # --- pass 1: robust reference level for a FIXED colour scale.
-    # The single global max is a poor anchor: at closest approach the field at
-    # the electron is a brief, very intense spike, and anchoring there pushes
-    # the (much weaker) SPP on the wire into the dark. Instead use the MEDIAN
-    # over frames of each frame's 99.9th percentile, which tracks the level of
-    # the structure you actually want to see.
-    if fixed_vmax is None:
-        levels = []
-        for f in files:
-            e = np.asarray(np.load(f)['E'], float)
-            e = e[np.isfinite(e) & (e > 0)]
-            if e.size:
-                levels.append(np.log10(np.percentile(e, 99.9)))
-        if levels:
-            gmax = float(np.median(levels))
-            # never clip the brightest structure entirely
-            gmax = max(gmax, float(np.median(levels)))
-        else:
-            gmax = -3.0
-    else:
-        gmax = fixed_vmax
-    vmin, vmax = gmax - dyn_range, gmax
-    print(f"fixed colour range: [{vmin:.2f}, {vmax:.2f}] (log10)  "
-          f"[override with --vmax / --dyn-range]")
+    # --- pass 1: one PHYSICAL reference and one NOISE FLOOR, both measured
+    # once and used for every frame, so the colour bar means the same thing
+    # throughout the movie and between runs.
+    #
+    # Reference: the peak induced field of the whole run (99.99th percentile,
+    # so a single hot node cannot set it). Frames are drawn as
+    #     log10( |E| / |E|_peak ),
+    # i.e. 0 at the strongest moment and negative thereafter. The source
+    # amplitude is arbitrary, so this ratio is the meaningful quantity.
+    #
+    # Floor: the field before the electron arrives is numerically zero, so any
+    # pre-arrival frame measures the round-off level of this run. Drawing
+    # below that level only renders noise, which is what makes late frames
+    # look busy once the plasmon has decayed. The bottom of the scale is
+    # therefore never set below that floor.
+    peak = 0.0
+    noise = 0.0
+    for f in files:
+        d = np.load(f)
+        e = np.asarray(d['E'], float)
+        e = e[np.isfinite(e) & (e > 0)]
+        if not e.size:
+            continue
+        peak = max(peak, float(np.percentile(e, 99.99)))
+        if float(d['t_fs']) - t_center_fs < -0.2:      # electron not yet there
+            noise = max(noise, float(np.percentile(e, 99.9)))
+    if peak <= 0:
+        peak = 1.0
+    ref = np.log10(peak)
+
+    vmax = 0.0 if fixed_vmax is None else float(fixed_vmax) - ref
+    vmin = vmax - dyn_range
+    if noise > 0:
+        noise_rel = np.log10(noise) - ref
+        if vmin < noise_rel + floor_margin:
+            vmin = noise_rel + floor_margin
+            print(f"colour floor raised to the measured noise level "
+                  f"({noise_rel:.1f} dec below peak) + {floor_margin} dec")
+    print(f"peak |E| = {peak:.3e} (arb.); colour range "
+          f"[{vmin:.2f}, {vmax:.2f}] in log10(|E|/|E|peak), identical on "
+          f"every frame")
 
     gx, gz = np.mgrid[-0.78:0.78:complex(0,nx), -zoom:zoom:complex(0,nz)]
     for f in files:
         d = np.load(f)
         E = np.asarray(d['E'], float); t_fs = float(d['t_fs']) - t_center_fs
-        L = np.log10(E + 1e-30)
+        L = np.log10(E + 1e-30) - ref          # log10(|E| / |E|peak)
         g = griddata((xs, zs), L, (gx, gz), method='linear')
         fig, ax = plt.subplots(figsize=(10, 4.4))
         pc = ax.pcolormesh(gx, gz, g, shading='gouraud', cmap='viridis',
@@ -79,7 +96,7 @@ def make_frames(outdir, zoom=0.35, nx=700, nz=320, t_center_fs=2.0,
         ax.set_xlabel('x (µm)'); ax.set_ylabel('z (µm)')
         ax.set_title(f't = {t_fs:+.2f} fs')
         cb = fig.colorbar(pc, ax=ax, pad=0.02, fraction=0.03)
-        cb.set_label(r'$\log_{10}|E^{\rm ind}|$ (arb.)')
+        cb.set_label(r'$\log_{10}\,|E^{\rm ind}| / |E^{\rm ind}|_{\rm peak}$')
         tag = os.path.basename(f).replace("slice_", "").replace(".npz", "")
         fig.savefig(os.path.join(outdir, "frames", f"f_{tag}.png"),
                     dpi=130, bbox_inches='tight')
@@ -220,6 +237,9 @@ if __name__ == "__main__":
                          "relative to it, as in the paper")
     ap.add_argument("--dyn-range", type=float, default=3.0,
                     help="decades shown below the reference level")
+    ap.add_argument("--floor-margin", type=float, default=0.5,
+                    help="decades of headroom kept above the measured noise "
+                         "floor (0 disables the floor)")
     ap.add_argument("--vmax", type=float, default=None,
                     help="set the top of the colour scale explicitly (log10); "
                          "overrides the automatic reference level")
@@ -227,7 +247,8 @@ if __name__ == "__main__":
     do_all = not (a.frames or a.spectrum)
     if a.frames or do_all:
         make_frames(a.outdir, zoom=a.zoom, t_center_fs=a.t_center,
-                    dyn_range=a.dyn_range, fixed_vmax=a.vmax)
+                    dyn_range=a.dyn_range, fixed_vmax=a.vmax,
+                    floor_margin=a.floor_margin)
     if a.spectrum or do_all:
         eels_spectrum(a.outdir)
         wire_spacetime(a.outdir)

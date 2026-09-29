@@ -51,6 +51,8 @@ SIGMA_E     = 5.0
 Q_AMP       = -1.0
 T_CENTER_FS = 2.0
 C_CFL       = 0.3
+PML_NM      = 300.0                   # absorber thickness, matches make_mesh.py
+SIGMA_MAX   = 0.15                    # sponge strength at the outer boundary
 SLICE_YTOL  = 5.0                     # nm half-thickness of the y~0 slice
 REC_EVERY   = 20                      # record Ez along the trajectory every Nth
                                       # step (Nyquist at 4 eV needs ~fs/100, so
@@ -244,10 +246,25 @@ def main(mesh_path, total_fs, outdir, snap_every_fs, cfl, clip_pct):
     print(f"dt={dt/c_phys:.3e} fs; steps={nsteps}", flush=True)
 
     # sponge
-    dxp = np.maximum(0, np.abs(x)-900.)/300.
-    dyp = np.maximum(0, np.abs(y)-300.)/300.
-    dzp = np.maximum(0, np.abs(z)-300.)/300.
-    sigma_np = 0.15*(dxp**3+dyp**3+dzp**3)
+    # Absorbing sponge, derived FROM THE MESH rather than hard-coded, so the
+    # solver and the mesh script cannot silently disagree about where the
+    # physical region ends.
+    #
+    # This matters physically: the wire radiates into the vacuum, and those
+    # outgoing wavefronts are visible only while they are inside the physical
+    # region. A front travels c*t, i.e. 300 nm in 1 fs, so a transverse
+    # half-extent of 300 nm absorbs the radiation after about one femtosecond
+    # and no spherical wavefronts appear in the snapshots.
+    hx, hy, hz = np.abs(VX[:,0]).max(), np.abs(VX[:,1]).max(), np.abs(VX[:,2]).max()
+    dxp = np.maximum(0, np.abs(x)-(hx-PML_NM))/PML_NM
+    dyp = np.maximum(0, np.abs(y)-(hy-PML_NM))/PML_NM
+    dzp = np.maximum(0, np.abs(z)-(hz-PML_NM))/PML_NM
+    sigma_np = SIGMA_MAX*(dxp**3+dyp**3+dzp**3)
+    print(f"domain half-extent: x {hx:.0f}, y {hy:.0f}, z {hz:.0f} nm; "
+          f"PML {PML_NM:.0f} nm")
+    print(f"clear vacuum above the wire: {hz-PML_NM-R_WIRE:.0f} nm "
+          f"-> outgoing fronts stay visible for "
+          f"{(hz-PML_NM-R_WIRE)/c_phys:.1f} fs")
 
     # ---- move everything to device
     DT = _dtype()

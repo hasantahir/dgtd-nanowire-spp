@@ -16,7 +16,7 @@ fs   = 1e-15
 c    = 299.792458
 
 
-def make_frames(outdir, zoom=0.35, nx=700, nz=320, t_center_fs=2.0,
+def make_frames(outdir, zoom=0.60, nx=700, nz=320, t_center_fs=2.0,
                 dyn_range=3.0, fixed_vmax=None, floor_margin=0.5):
     """
     Frames on the y~0 slice.
@@ -78,7 +78,7 @@ def make_frames(outdir, zoom=0.35, nx=700, nz=320, t_center_fs=2.0,
           f"[{vmin:.2f}, {vmax:.2f}] in log10(|E|/|E|peak), identical on "
           f"every frame")
 
-    gx, gz = np.mgrid[-0.78:0.78:complex(0,nx), -zoom:zoom:complex(0,nz)]
+    gx, gz = np.mgrid[-1.00:1.00:complex(0,nx), -zoom:zoom:complex(0,nz)]
     for f in files:
         d = np.load(f)
         E = np.asarray(d['E'], float); t_fs = float(d['t_fs']) - t_center_fs
@@ -231,7 +231,7 @@ if __name__ == "__main__":
     ap.add_argument("outdir")
     ap.add_argument("--frames", action="store_true")
     ap.add_argument("--spectrum", action="store_true")
-    ap.add_argument("--zoom", type=float, default=0.35)
+    ap.add_argument("--zoom", type=float, default=0.60)
     ap.add_argument("--t-center", type=float, default=2.0,
                     help="fs of closest approach; frames are labelled "
                          "relative to it, as in the paper")

@@ -23,7 +23,14 @@ gmsh.option.setNumber("Geometry.OCCFixSmallFaces", 1)
 L_wire    = 1200.0
 R_wire    = 15.0
 d_PhyD_x  = 1800.0
-d_PhyD_yz = 600.0
+# Transverse extent: the wire radiates into the vacuum, and an outgoing front
+# travels 300 nm per femtosecond. A half-extent of 300 nm (d_PhyD_yz = 600)
+# therefore absorbs that radiation after about one femtosecond, and the
+# spherical wavefronts seen in the reference figures never appear. 1200 nm
+# gives +/-600 nm of physical region, about 2 fs of visible propagation.
+# Cost: roughly twice the far-field elements. The time step is unchanged,
+# because it is set by the small elements at the wire.
+d_PhyD_yz = 1200.0
 d_PML     = 300.0
 
 # Resolution. 5 nm near the wire resolves the 15 nm radius and the sigma_e=5 nm

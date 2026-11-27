@@ -3,15 +3,24 @@ paper_mesh.py — silver nanowire mesh for the DGTD SPP simulation.
 Zhao et al., PRB 113, 085425 (2026), Fig. 2 geometry.
 
   R = 15 nm, L = 1.2 um, hemispherical caps
-  physical domain 1.8 x 0.6 x 0.6 um, PML margin 0.3 um per side
+  physical domain 1.8 x 1.2 x 1.2 um, PML margin 0.3 um per side
   written in micrometres (the solver scales x1000 -> nm)
 
-Run:  python paper_mesh.py
+Run:  python scripts/make_mesh.py [--vacuum-size 50] [--out paper_mesh.msh]
 """
+import argparse
 import gmsh
 import sys
 
-gmsh.initialize(sys.argv)
+_ap = argparse.ArgumentParser(description=__doc__,
+                              formatter_class=argparse.RawDescriptionHelpFormatter)
+_ap.add_argument("--vacuum-size", type=float, default=50.0,
+                 help="target element size (nm) in the vacuum of the physical "
+                      "region; 0 keeps the old coarse far field")
+_ap.add_argument("--out", default="paper_mesh.msh")
+ARGS, _gmsh_argv = _ap.parse_known_args()
+
+gmsh.initialize([sys.argv[0]] + _gmsh_argv)
 gmsh.model.add("Ag_Nanowire_R15")
 
 # OCC robustness: the cylinder+sphere fuse can hit orientation warnings
@@ -37,9 +46,21 @@ d_PML     = 300.0
 # source; coarse far field. Raising SIZE_MIN speeds the run but under-resolves
 # the metal skin.
 SIZE_MIN = 5.0
-SIZE_MAX = 150.0
+SIZE_MAX = 150.0      # in the absorbing layer
 DIST_MIN = 20.0
 DIST_MAX = 250.0
+
+# Vacuum resolution inside the physical region. The fast electron passes 5 nm
+# from the wire and excites its high-frequency surface plasmon (near
+# hbar*wp/sqrt(2) = 6.5 eV), which radiates. The concentric wavefronts in the
+# paper's movie are spaced 0.104 um in |E|, i.e. a wavelength of ~208 nm
+# (~6 eV). A p = 3 element must be no larger than about lambda/2.5 to carry
+# such a wave across the domain: at ~1 element per wavelength (the old
+# 150 nm target, ~220 nm edges) a 1-D Bloch analysis keeps only 24% of the
+# amplitude after 750 nm with 0.33 rad phase error per wavelength; at
+# 2.5 elements per wavelength it keeps >99%. The time step is unchanged
+# because it is set by the small elements at the wire.
+VACUUM_SIZE = ARGS.vacuum_size
 
 # ---------------------------------------------------------------- geometry
 cyl       = gmsh.model.occ.addCylinder(-L_wire/2, 0, 0, L_wire, 0, 0, R_wire)
@@ -97,7 +118,19 @@ gmsh.model.mesh.field.setNumber(2, "SizeMin", SIZE_MIN)
 gmsh.model.mesh.field.setNumber(2, "SizeMax", SIZE_MAX)
 gmsh.model.mesh.field.setNumber(2, "DistMin", DIST_MIN)
 gmsh.model.mesh.field.setNumber(2, "DistMax", DIST_MAX)
-gmsh.model.mesh.field.setAsBackgroundMesh(2)
+if VACUUM_SIZE > 0:
+    gmsh.model.mesh.field.add("Box", 3)
+    for _k, _val in dict(VIn=VACUUM_SIZE, VOut=SIZE_MAX,
+                         XMin=-d_PhyD_x/2, XMax=d_PhyD_x/2,
+                         YMin=-d_PhyD_yz/2, YMax=d_PhyD_yz/2,
+                         ZMin=-d_PhyD_yz/2, ZMax=d_PhyD_yz/2,
+                         Thickness=d_PML/2).items():
+        gmsh.model.mesh.field.setNumber(3, _k, _val)
+    gmsh.model.mesh.field.add("Min", 4)
+    gmsh.model.mesh.field.setNumbers(4, "FieldsList", [2, 3])
+    gmsh.model.mesh.field.setAsBackgroundMesh(4)
+else:
+    gmsh.model.mesh.field.setAsBackgroundMesh(2)
 
 gmsh.option.setNumber("Mesh.MeshSizeMin", 0.0)
 gmsh.option.setNumber("Mesh.MeshSizeMax", SIZE_MAX)
@@ -119,7 +152,7 @@ for _ in range(3):
 gmsh.model.mesh.optimize("Laplace2D")
 
 gmsh.option.setNumber("Mesh.ScalingFactor", 0.001)   # nm -> um on write
-gmsh.write("paper_mesh.msh")
+gmsh.write(ARGS.out)
 
 # report the min insphere: this is what sets the timestep
 import numpy as _np
@@ -138,8 +171,18 @@ _rin = 3.0*_vol/_A
 print(f"insphere radius: min {_rin.min():.3f}, 1st pct "
       f"{_np.percentile(_rin,1):.3f}, median {_np.median(_rin):.3f} nm")
 print("  (min insphere sets the timestep; aim for > ~1.5 nm)")
+_edges = [(0,1),(0,2),(0,3),(1,2),(1,3),(2,3)]
+_hmax = _np.max([_np.linalg.norm(_v[:,i]-_v[:,j],axis=1) for i,j in _edges], axis=0)
+_cen = _v.mean(axis=1)
+_far = ((_np.abs(_cen[:,0]) < d_PhyD_x/2) & (_np.abs(_cen[:,1]) < d_PhyD_yz/2)
+        & (_np.abs(_cen[:,2]) < d_PhyD_yz/2)
+        & (_np.hypot(_cen[:,1], _cen[:,2]) > 200.0))
+if _far.any():
+    _h = _np.median(_hmax[_far])
+    print(f"vacuum >200 nm from the wire: median longest edge {_h:.0f} nm "
+          f"-> {208.0/_h:.1f} elements per 208 nm wavelength (want >= 2)")
 
 ntet = len(gmsh.model.mesh.getElements(dim=3)[1][0])
-print(f"paper_mesh.msh: R={R_wire} nm, {ntet} tetrahedra, "
+print(f"{ARGS.out}: R={R_wire} nm, {ntet} tetrahedra, "
       f"near-wire size ~{SIZE_MIN} nm")
 gmsh.finalize()

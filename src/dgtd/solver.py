@@ -11,15 +11,21 @@ Formulation (unchanged, already validated):
   - upwind flux, vacuum impedances (eps_inf = 1)
   - CFL: dt = C_CFL * min(r_insphere) / (N+1)^2
 
-PHYSICS CORRECTIONS in this version
-  1. EELS is now recorded as Ez ALONG THE WHOLE ELECTRON TRAJECTORY LINE
-     (paper Eq. 3/5 needs the line integral over z), not at a single node.
-  2. Field snapshots are a TRUE y~0 SLICE (previously all y collapsed onto
-     the (x,z) plane, which is what produced the speckle).
-  3. Raw slice data is dumped to .npz so plots can be remade without re-running.
+Output (all in --outdir):
+  plane_XXXXXXX.npz   |E_ind| on a regular grid in the plane y = PLANE_Y,
+                      obtained by evaluating the DG polynomials at the grid
+                      points (no interpolation between mesh nodes)
+  plane_coords.npz    the grid axes
+  eels_line.npz       Ez_ind evaluated exactly along the electron trajectory
+  wire_line.npz       |E_ind| evaluated along a line parallel to the wire
+  run_info.json       parameters needed by the post-processing (t_center, ...)
+
+Source: Gaussian electron charge (paper Supplemental S7), started far from
+the wire and faded in smoothly, so the start-up does not ring the wire. See
+source.py for the numbers.
 """
 import numpy as np
-import time, os, sys, argparse
+import time, os, sys, argparse, json
 
 # ---------------------------------------------------------------- GPU backend
 try:
@@ -38,6 +44,8 @@ def _dtype():
 from .dg_nodal3d import build_reference_full
 from .dg_geom import geometric_factors, normals_surface
 from .dg_connect import build_face_connectivity
+from .sampling import PointSampler
+from .source import make_incident_field
 
 # ---------------------------------------------------------------- parameters
 ORDER       = 3
@@ -48,12 +56,20 @@ SRC_B       = 5.0
 SRC_X0      = 360.0
 SRC_Y0      = R_WIRE + SRC_B          # 20 nm
 SIGMA_E     = 5.0
-Q_AMP       = -1.0
-T_CENTER_FS = 2.0
+Q_AMP       = -1.0                    # electron charge, units of e
+SRC_PROFILE = "gaussian"              # paper's Gaussian charge ("plummer" = old)
+T_CENTER_FS = 10.0                    # closest approach; electron starts
+                                      # v*T = 1.2 um away
+RAMP_FS     = 5.0                     # smooth fade-in of the incident field.
+                                      # Together these cut the start-up kick
+                                      # ~300x relative to the old 2 fs abrupt
+                                      # start (see source.py)
+E_UNIT_V_PER_NM = 1.439964547         # e/(4 pi eps0 nm^2) in V/nm
 C_CFL       = 0.3
 PML_NM      = 300.0                   # absorber thickness, matches make_mesh.py
 SIGMA_MAX   = 0.15                    # sponge strength at the outer boundary
-SLICE_YTOL  = 5.0                     # nm half-thickness of the y~0 slice
+PLANE_Y     = 0.0                     # snapshot plane (contains the wire axis)
+PLANE_DH    = 4.0                     # snapshot grid spacing, nm
 REC_EVERY   = 20                      # record Ez along the trajectory every Nth
                                       # step (Nyquist at 4 eV needs ~fs/100, so
                                       # this is safe and removes 95% of the
@@ -205,8 +221,13 @@ def make_rhs(op, phys):
 
 
 # ---------------------------------------------------------------- main
-def main(mesh_path, total_fs, outdir, snap_every_fs, cfl, clip_pct):
+def main(mesh_path, total_fs, outdir, snap_every_fs, cfl, clip_pct,
+         t_center_fs=T_CENTER_FS, ramp_fs=RAMP_FS, plane_y=PLANE_Y,
+         plane_dh=PLANE_DH, profile=SRC_PROFILE):
     os.makedirs(outdir, exist_ok=True)
+    if ramp_fs > t_center_fs:
+        raise ValueError("the fade-in must finish before closest approach "
+                         f"(ramp {ramp_fs} fs > t_center {t_center_fs} fs)")
     print(f"backend: {'CuPy/GPU' if GPU else 'NumPy/CPU'}; order p={ORDER}; "
           f"dtype={'fp32' if FP32 else 'fp64'}", flush=True)
 
@@ -280,12 +301,18 @@ def main(mesh_path, total_fs, outdir, snap_every_fs, cfl, clip_pct):
 
     m_dev = dev(metal)
     xm = dev(x[metal]); ym = dev(y[metal]); zm = dev(z[metal])
-    gL = 1.0/np.sqrt(1.0-SRC_V**2)
-    def E_inc(t_sim):
-        z_e = SRC_V*(t_sim - T_CENTER_FS*c_phys)
-        dx = xm-SRC_X0; dy = ym-SRC_Y0; dz = zm-z_e
-        Rd = (dx*dx + dy*dy + (gL*dz)**2 + SIGMA_E**2)**1.5
-        return (Q_AMP*gL*dx/Rd, Q_AMP*gL*dy/Rd, Q_AMP*gL*dz/Rd)
+    if GPU:
+        from cupyx.scipy.special import erf as _erf
+    else:
+        from scipy.special import erf as _erf
+    E_inc = make_incident_field(
+        xm, ym, zm, v=SRC_V, x0=SRC_X0, y0=SRC_Y0, sigma=SIGMA_E, q=Q_AMP,
+        t_center=t_center_fs*c_phys, ramp_len=ramp_fs*c_phys,
+        profile=profile, xp=xp, erf=_erf)
+    z_start = -SRC_V*t_center_fs*c_phys
+    print(f"source: {profile} charge, sigma {SIGMA_E} nm; starts at "
+          f"z = {z_start:.0f} nm ({t_center_fs} fs before closest approach), "
+          f"faded in over {ramp_fs} fs", flush=True)
 
     phys = dict(metal_elems=m_dev, wp2=WP2, gamma=GAMMA,
                 sigma=dev(sigma_np), E_inc=E_inc)
@@ -294,104 +321,129 @@ def main(mesh_path, total_fs, outdir, snap_every_fs, cfl, clip_pct):
     F   = [xp.zeros((K,Np), dtype=DT) for _ in range(9)]
     res = [xp.zeros((K,Np), dtype=DT) for _ in range(9)]
 
-    rk4a = xp.asarray([0.0,-0.4178904745,-1.192151694,-1.697784692,-1.514183444], dtype=DT)
-    rk4b = xp.asarray([0.1496590219,0.3792103129,0.8229550293,0.6994504559,0.1530572479], dtype=DT)
+    # Carpenter-Kennedy low-storage RK4(5): a, b and the stage times c.
+    # The incident field is evaluated at each stage's own time.
+    rk4a = [0.0,-0.4178904745,-1.192151694,-1.697784692,-1.514183444]
+    rk4b = [0.1496590219,0.3792103129,0.8229550293,0.6994504559,0.1530572479]
+    rk4c = [0.0,0.1496590219,0.3704009573,0.6222557631,0.9582821306]
 
-    # ---- EELS: Ez along the ELECTRON TRAJECTORY LINE (paper Eq. 3/5)
-    # trajectory is the line (x0, y0, z) for z in the physical domain
+    def sampler(pts):
+        s_ = PointSampler(VX, EToV, ref, ORDER, pts, xp=xp, dtype=DT)
+        if s_.n_missing:
+            print(f"  NOTE: {s_.n_missing} of {len(pts)} sample points lie "
+                  "outside the mesh and read as 0", flush=True)
+        return s_
+
+    # ---- EELS: Ez along the ELECTRON TRAJECTORY LINE (paper Eq. 3/5),
+    # evaluated exactly at each point of the line
     NZ = 512
-    z_line = np.linspace(-900.0, 900.0, NZ)
+    zlim = min(900.0, hz - 1.0)
+    z_line = np.linspace(-zlim, zlim, NZ)
     traj = np.stack([np.full(NZ,SRC_X0), np.full(NZ,SRC_Y0), z_line], axis=1)
-    cent = np.stack([x.mean(1), y.mean(1), z.mean(1)], axis=1)
-    # nearest element to each trajectory sample (built once on CPU)
-    from scipy.spatial import cKDTree
-    tree = cKDTree(cent)
-    _, traj_elem = tree.query(traj)
-    traj_elem_dev = dev(np.asarray(traj_elem, dtype=np.int64))
+    traj_s = sampler(traj)
     nrec    = nsteps//REC_EVERY + 1
     Ez_line = np.zeros((nrec, NZ), dtype=np.float32)
 
     # ---- WIRE-AXIS probe (paper Fig. 2f): a line PARALLEL to the nanowire,
-    # just outside its surface. SPP wave packets propagate along x, so this is
-    # the cut that reveals the group velocity and the cap reflections. The
-    # trajectory probe above runs along z and cannot show this.
+    # 5 nm outside its surface, on the electron's side.
     NXW = 512
     x_line = np.linspace(-750.0, 750.0, NXW)
     wire_pts = np.stack([x_line, np.full(NXW, R_WIRE + 5.0),
                          np.zeros(NXW)], axis=1)
-    _, wire_elem = tree.query(wire_pts)
-    wire_elem_dev = dev(np.asarray(wire_elem, dtype=np.int64))
+    wire_s = sampler(wire_pts)
     Ew_line = np.zeros((nrec, NXW), dtype=np.float32)
     tarr    = np.zeros(nrec)
-    print(f"EELS recording every {REC_EVERY} steps -> {nrec} samples "
-          f"({Ez_line.nbytes/1e6:.0f} MB)", flush=True)
+    print(f"line probes every {REC_EVERY} steps -> {nrec} samples "
+          f"({2*Ez_line.nbytes/1e6:.0f} MB)", flush=True)
 
-    # ---- y~0 slice indices for snapshots (TRUE slice, not a projection)
-    ytol = SLICE_YTOL
-    for _ in range(8):
-        sl = np.abs(y) < ytol
-        if sl.sum() > 5000:
-            break
-        ytol *= 2.0
-    if sl.sum() == 0:
-        raise RuntimeError("empty y~0 slice — check mesh units/geometry")
-    if ytol != SLICE_YTOL:
-        print(f"NOTE: widened slice tolerance to {ytol:.1f} nm to capture nodes")
-    sl_flat = np.where(sl.ravel())[0]
-    x_sl = x.ravel()[sl_flat]; z_sl = z.ravel()[sl_flat]
-    np.savez_compressed(os.path.join(outdir,"slice_coords.npz"),
-                        x=x_sl, z=z_sl, ytol=ytol)
-    sl_dev = dev(sl_flat)
-    print(f"slice nodes (|y|<{ytol:.1f} nm): {sl_flat.size}", flush=True)
+    # ---- snapshot plane: regular grid on y = plane_y covering the domain
+    gx = np.arange(-hx, hx + 1e-9, plane_dh)
+    gz = np.arange(-hz, hz + 1e-9, plane_dh)
+    GX, GZ = np.meshgrid(gx, gz)                       # (nz, nx)
+    plane_pts = np.stack([GX.ravel(), np.full(GX.size, plane_y), GZ.ravel()], 1)
+    t_loc = time.time()
+    plane_s = sampler(plane_pts)
+    print(f"snapshot plane y = {plane_y} nm: {gx.size} x {gz.size} points at "
+          f"{plane_dh} nm (located in {time.time()-t_loc:.1f} s)", flush=True)
+    np.savez_compressed(os.path.join(outdir, "plane_coords.npz"),
+                        x=gx, z=gz, y=plane_y)
+
+    info = dict(t_center_fs=t_center_fs, ramp_fs=ramp_fs, v=SRC_V,
+                x0=SRC_X0, y0=SRC_Y0, sigma_e=SIGMA_E, profile=profile,
+                order=ORDER, R=R_WIRE, L=L_WIRE, plane_y=plane_y,
+                plane_dh=plane_dh, e_unit_V_per_nm=E_UNIT_V_PER_NM,
+                half_extent_nm=[float(hx), float(hy), float(hz)], pml_nm=PML_NM,
+                dt_fs=dt/c_phys, total_fs=total_fs, mesh=os.path.abspath(mesh_path),
+                field_units="e/(4 pi eps0 nm^2); multiply by e_unit_V_per_nm for V/nm")
+    with open(os.path.join(outdir, "run_info.json"), "w") as fh:
+        json.dump(info, fh, indent=1)
 
     snap_every = max(1, int(snap_every_fs*c_phys/dt))
+    nfill = 0
     t0 = time.time()
     for step in range(nsteps):
         tsim = step*dt
         for i in range(5):
-            rh = rhs(F[0],F[1],F[2],F[3],F[4],F[5],F[6],F[7],F[8], tsim)
+            rh = rhs(F[0],F[1],F[2],F[3],F[4],F[5],F[6],F[7],F[8],
+                     tsim + rk4c[i]*dt)
             for q in range(9):
                 res[q] = rk4a[i]*res[q] + dt*rh[q]
                 F[q]   = F[q] + rk4b[i]*res[q]
+        tnew = tsim + dt                                # time of F now
 
         if step % REC_EVERY == 0:
             ir = step//REC_EVERY
-            tarr[ir] = tsim
-            Ez_line[ir] = to_cpu(F[5][traj_elem_dev, 0]).astype(np.float32)
-            Ew = xp.sqrt(F[3][wire_elem_dev,0]**2 + F[4][wire_elem_dev,0]**2
-                         + F[5][wire_elem_dev,0]**2)
-            Ew_line[ir] = to_cpu(Ew).astype(np.float32)
+            nfill = ir + 1
+            tarr[ir] = tnew
+            Ez_line[ir] = to_cpu(traj_s(F[5])).astype(np.float32)
+            Ew_line[ir] = to_cpu(wire_s.magnitude(F[3], F[4], F[5])).astype(np.float32)
 
         if step % snap_every == 0:
-            Emag = xp.sqrt(F[3]**2+F[4]**2+F[5]**2).reshape(-1)[sl_dev]
+            Emag = plane_s.magnitude(F[3], F[4], F[5]).reshape(GX.shape)
             np.savez_compressed(
-                os.path.join(outdir, f"slice_{step:07d}.npz"),
-                E=to_cpu(Emag).astype(np.float32), t_fs=tsim/c_phys)
+                os.path.join(outdir, f"plane_{step:07d}.npz"),
+                E=to_cpu(Emag).astype(np.float32), t_fs=tnew/c_phys)
             mE = float(to_cpu(xp.max(xp.abs(F[5]))))
             el = time.time()-t0
             rate = (step+1)/el
             eta = (nsteps-step)/max(rate,1e-9)/3600
-            print(f"step {step}/{nsteps} t={tsim/c_phys:7.3f} fs "
-                  f"max|Ez|={mE:.3e} {rate:.1f} step/s ETA {eta:.1f} h", flush=True)
+            print(f"step {step}/{nsteps} t={tnew/c_phys - t_center_fs:+7.3f} fs "
+                  f"(from closest approach) max|Ez|={mE:.3e} {rate:.1f} step/s "
+                  f"ETA {eta:.1f} h", flush=True)
 
     np.savez_compressed(os.path.join(outdir,"eels_line.npz"),
-                        t=tarr, z=z_line, Ez=Ez_line, v=SRC_V, x0=SRC_X0,
-                        t_center=T_CENTER_FS*c_phys)
+                        t=tarr[:nfill], z=z_line, Ez=Ez_line[:nfill],
+                        v=SRC_V, x0=SRC_X0,
+                        t_center=t_center_fs*c_phys)
     np.savez_compressed(os.path.join(outdir,"wire_line.npz"),
-                        t=tarr, x=x_line, E=Ew_line,
-                        t_center=T_CENTER_FS*c_phys)
+                        t=tarr[:nfill], x=x_line, E=Ew_line[:nfill],
+                        t_center=t_center_fs*c_phys)
     print(f"done in {(time.time()-t0)/3600:.2f} h", flush=True)
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("mesh", nargs="?", default="paper_mesh.msh")
-    ap.add_argument("--total-fs", type=float, default=25.0)
+    ap.add_argument("--total-fs", type=float, default=90.0,
+                    help="simulated time from the start (the electron passes at --t-center)")
     ap.add_argument("--outdir", default="out")
     ap.add_argument("--snap-fs", type=float, default=0.25)
     ap.add_argument("--cfl", type=float, default=C_CFL)
     ap.add_argument("--clip-pct", type=float, default=1.0,
                     help="ignore this %% of worst sliver elements in the CFL "
                          "(0 = strict minimum)")
+    ap.add_argument("--t-center", type=float, default=T_CENTER_FS,
+                    help="fs from the start to closest approach (electron "
+                         "starts v*t_center before the wire)")
+    ap.add_argument("--ramp-fs", type=float, default=RAMP_FS,
+                    help="fade-in time of the incident field (0 = abrupt)")
+    ap.add_argument("--plane-y", type=float, default=PLANE_Y,
+                    help="y (nm) of the snapshot plane; 0 contains the wire axis")
+    ap.add_argument("--plane-dh", type=float, default=PLANE_DH,
+                    help="snapshot grid spacing in nm")
+    ap.add_argument("--source", choices=["gaussian", "plummer"],
+                    default=SRC_PROFILE, help="electron charge profile")
     a = ap.parse_args()
-    main(a.mesh, a.total_fs, a.outdir, a.snap_fs, a.cfl, a.clip_pct)
+    main(a.mesh, a.total_fs, a.outdir, a.snap_fs, a.cfl, a.clip_pct,
+         t_center_fs=a.t_center, ramp_fs=a.ramp_fs, plane_y=a.plane_y,
+         plane_dh=a.plane_dh, profile=a.source)

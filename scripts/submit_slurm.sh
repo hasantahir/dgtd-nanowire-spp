@@ -36,7 +36,7 @@ SCRATCH=${SLURM_SUBMIT_DIR}/out_${SLURM_JOB_ID}
 mkdir -p "$SCRATCH"
 
 srun python -m dgtd.solver paper_mesh.msh \
-     --total-fs 25.0 \
+     --total-fs 90.0 \
      --outdir "$SCRATCH" \
      --snap-fs 0.25 \
      --cfl 0.3

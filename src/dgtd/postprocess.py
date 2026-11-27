@@ -1,105 +1,148 @@
 """
 postprocess.py — make movie frames and the EELS spectrum from solver output.
-Runs on the CPU (login node) after the GPU job finishes; no re-simulation.
+Runs on the CPU after the GPU job finishes; no re-simulation.
 
-  python3 postprocess.py out/            # frames + spectrum
-  python3 postprocess.py out/ --frames   # frames only
+  python -m dgtd.postprocess out/            # frames + spectrum
+  python -m dgtd.postprocess out/ --frames   # frames only
+
+Frames use the convention of the paper's movie by default: log10 |E_ind| in
+V/nm on a FIXED range of -6 to -3.5. The near field of the wire (about
+10^-1.3 V/nm) saturates on purpose, so the much weaker radiated wavefronts
+and the plasmon wave packets are visible together.
 """
-import numpy as np, os, sys, glob, argparse
+import numpy as np, os, sys, glob, argparse, json
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
-from scipy.interpolate import griddata
 
 hbar = 6.582119569e-16
 fs   = 1e-15
 c    = 299.792458
+E_UNIT_V_PER_NM = 1.439964547      # field unit of the solver, in V/nm
 
 
-def make_frames(outdir, zoom=0.60, nx=700, nz=320, t_center_fs=2.0,
-                dyn_range=3.0, fixed_vmax=None, floor_margin=0.5):
-    """
-    Frames on the y~0 slice.
+def run_info(outdir):
+    """Parameters written by the solver (empty dict for older runs)."""
+    f = os.path.join(outdir, "run_info.json")
+    if os.path.exists(f):
+        with open(f) as fh:
+            return json.load(fh)
+    return {}
 
-    Two conventions matched to the paper:
-      * time origin at CLOSEST APPROACH (paper: "t = 0 when the electron is at
-        the closest approach"), so we subtract t_center_fs;
-      * a FIXED colour range taken from the global maximum over all frames.
-        Per-frame autoscaling makes the pre-arrival frames (where the field is
-        ~1e-13, i.e. numerically zero) show pure round-off noise at full
-        contrast, which looks like spurious field on the wire but is not.
-    """
+
+def _trim(t, *arrays):
+    """Drop unfilled trailing rows (older runs pre-allocated the arrays)."""
+    n = len(t)
+    while n > 1 and t[n-1] == 0:
+        n -= 1
+    return (t[:n],) + tuple(a[:n] for a in arrays)
+
+
+def _snapshots(outdir):
+    """Yield (t_fs, x_um, z_um, |E| grid) for every snapshot, oldest format last."""
+    planes = sorted(f for f in glob.glob(os.path.join(outdir, "plane_*.npz"))
+                    if not f.endswith("plane_coords.npz"))
+    if planes:
+        co = np.load(os.path.join(outdir, "plane_coords.npz"))
+        x, z = co['x']/1000.0, co['z']/1000.0
+        for f in planes:
+            d = np.load(f)
+            yield f, float(d['t_fs']), x, z, np.asarray(d['E'], float)
+        return
+    slices = sorted(f for f in glob.glob(os.path.join(outdir, "slice_*.npz"))
+                    if not f.endswith("slice_coords.npz"))
+    if not slices:
+        return
+    print("NOTE: old-format run (slice_*.npz). These hold only the mesh nodes "
+          "near y = 0; the gaps between them are filled by linear "
+          "interpolation, which draws polygons that are not in the field. "
+          "Re-run the solver for exact plane snapshots.")
+    from scipy.interpolate import griddata
     co = np.load(os.path.join(outdir, "slice_coords.npz"))
-    xs, zs = co['x']/1000.0, co['z']/1000.0        # nm -> um
-    files = sorted(f for f in glob.glob(os.path.join(outdir, "slice_*.npz"))
-                   if not f.endswith("slice_coords.npz"))
-    print(f"{len(files)} snapshots; {xs.size} slice nodes")
+    xs, zs = co['x']/1000.0, co['z']/1000.0
+    x = np.linspace(xs.min(), xs.max(), 900); z = np.linspace(zs.min(), zs.max(), 700)
+    GX, GZ = np.meshgrid(x, z)
+    for f in slices:
+        d = np.load(f)
+        g = griddata((xs, zs), np.asarray(d['E'], float), (GX, GZ), method='linear')
+        yield f, float(d['t_fs']), x, z, np.nan_to_num(g)
+
+
+def _wire_outline(ax, R_um, L_um):
+    kw = dict(color='w', lw=0.8, alpha=0.9)
+    ax.plot([-L_um/2, L_um/2], [R_um, R_um], **kw)
+    ax.plot([-L_um/2, L_um/2], [-R_um, -R_um], **kw)
+    th = np.linspace(-np.pi/2, np.pi/2, 40)
+    ax.plot(L_um/2 + R_um*np.cos(th), R_um*np.sin(th), **kw)
+    ax.plot(-L_um/2 - R_um*np.cos(th), R_um*np.sin(th), **kw)
+
+
+def make_frames(outdir, t_center_fs=None, scale="absolute", vmin=None,
+                vmax=None, dyn_range=3.0, xlim=(-1.2, 1.2), zlim=(-0.8, 0.8),
+                dpi=130):
+    """
+    One PNG per snapshot in outdir/frames.
+
+    scale = "absolute": log10 |E_ind| in V/nm, default range [-6, -3.5]
+                        (the paper's movie). Same meaning in every frame and
+                        between runs.
+    scale = "relative": log10 (|E_ind| / peak of the run), range
+                        [-dyn_range, 0].
+    """
+    info = run_info(outdir)
+    if t_center_fs is None:
+        t_center_fs = info.get("t_center_fs", 2.0)
+    e_unit = info.get("e_unit_V_per_nm", E_UNIT_V_PER_NM)
+    x0_um = info.get("x0", 360.0)/1000.0
+    v = info.get("v", 0.4)
+    R_um = info.get("R", 15.0)/1000.0; L_um = info.get("L", 1200.0)/1000.0
+    ext = info.get("half_extent_nm"); pml = info.get("pml_nm", 300.0)
+
+    n_snap = len(glob.glob(os.path.join(outdir, "plane_*.npz"))) - 1
+    if n_snap <= 0:
+        n_snap = len(glob.glob(os.path.join(outdir, "slice_*.npz"))) - 1
+    if n_snap <= 0:
+        print("no snapshots found in", outdir); return
+    print(f"{n_snap} snapshots; closest approach at {t_center_fs} fs")
     os.makedirs(os.path.join(outdir, "frames"), exist_ok=True)
 
-    # --- pass 1: one PHYSICAL reference and one NOISE FLOOR, both measured
-    # once and used for every frame, so the colour bar means the same thing
-    # throughout the movie and between runs.
-    #
-    # Reference: the peak induced field of the whole run (99.99th percentile,
-    # so a single hot node cannot set it). Frames are drawn as
-    #     log10( |E| / |E|_peak ),
-    # i.e. 0 at the strongest moment and negative thereafter. The source
-    # amplitude is arbitrary, so this ratio is the meaningful quantity.
-    #
-    # Floor: the field before the electron arrives is numerically zero, so any
-    # pre-arrival frame measures the round-off level of this run. Drawing
-    # below that level only renders noise, which is what makes late frames
-    # look busy once the plasmon has decayed. The bottom of the scale is
-    # therefore never set below that floor.
-    peak = 0.0
-    noise = 0.0
-    for f in files:
-        d = np.load(f)
-        e = np.asarray(d['E'], float)
-        e = e[np.isfinite(e) & (e > 0)]
-        if not e.size:
-            continue
-        peak = max(peak, float(np.percentile(e, 99.99)))
-        if float(d['t_fs']) - t_center_fs < -0.2:      # electron not yet there
-            noise = max(noise, float(np.percentile(e, 99.9)))
-    if peak <= 0:
-        peak = 1.0
-    ref = np.log10(peak)
+    if scale == "absolute":
+        lo = -6.0 if vmin is None else vmin
+        hi = -3.5 if vmax is None else vmax
+        offset = np.log10(e_unit)
+        label = r'$\log_{10}\,|E^{\rm ind}|$ (V nm$^{-1}$)'
+    else:
+        peak = max(float(np.percentile(E[E > 0], 99.99)) if (E > 0).any() else 0.0
+                   for _, _, _, _, E in _snapshots(outdir)) or 1.0
+        hi = 0.0 if vmax is None else vmax
+        lo = hi - dyn_range if vmin is None else vmin
+        offset = -np.log10(peak)
+        label = r'$\log_{10}\,|E^{\rm ind}| / |E^{\rm ind}|_{\rm peak}$'
+    print(f"colour range [{lo}, {hi}] ({scale}), identical on every frame")
 
-    vmax = 0.0 if fixed_vmax is None else float(fixed_vmax) - ref
-    vmin = vmax - dyn_range
-    if noise > 0:
-        noise_rel = np.log10(noise) - ref
-        if vmin < noise_rel + floor_margin:
-            vmin = noise_rel + floor_margin
-            print(f"colour floor raised to the measured noise level "
-                  f"({noise_rel:.1f} dec below peak) + {floor_margin} dec")
-    print(f"peak |E| = {peak:.3e} (arb.); colour range "
-          f"[{vmin:.2f}, {vmax:.2f}] in log10(|E|/|E|peak), identical on "
-          f"every frame")
-
-    gx, gz = np.mgrid[-1.00:1.00:complex(0,nx), -zoom:zoom:complex(0,nz)]
-    for f in files:
-        d = np.load(f)
-        E = np.asarray(d['E'], float); t_fs = float(d['t_fs']) - t_center_fs
-        L = np.log10(E + 1e-30) - ref          # log10(|E| / |E|peak)
-        g = griddata((xs, zs), L, (gx, gz), method='linear')
-        fig, ax = plt.subplots(figsize=(10, 4.4))
-        pc = ax.pcolormesh(gx, gz, g, shading='gouraud', cmap='viridis',
-                           vmin=vmin, vmax=vmax)
-        ax.add_patch(plt.Rectangle((-0.6, -0.015), 1.2, 0.03, fill=False,
-                                   edgecolor='w', ls='--', lw=0.8, alpha=0.8))
-        # electron position (moves in z at v = 0.4c, closest approach at t=0)
-        z_e = 0.4*299.792458*(t_fs)/1000.0
-        if abs(z_e) <= zoom:
-            ax.plot(0.36, z_e, 'o', color='red', ms=5, zorder=5)
+    for f, t_fs, x, z, E in _snapshots(outdir):
+        tp = t_fs - t_center_fs
+        # exact zeros (field not yet arrived) are drawn as the bottom colour
+        L = np.log10(np.maximum(E, 1e-300)) + offset
+        fig, ax = plt.subplots(figsize=(10, 6.6*(zlim[1]-zlim[0])/(xlim[1]-xlim[0])+1.2))
+        im = ax.imshow(L, origin='lower', extent=[x[0], x[-1], z[0], z[-1]],
+                       cmap='viridis', vmin=lo, vmax=hi, interpolation='bilinear')
+        if ext:                                   # physical region (inside PML)
+            px, pz = (ext[0]-pml)/1000.0, (ext[2]-pml)/1000.0
+            ax.add_patch(plt.Rectangle((-px, -pz), 2*px, 2*pz, fill=False,
+                                       edgecolor='w', ls='--', lw=0.7, alpha=0.6))
+        _wire_outline(ax, R_um, L_um)
+        z_e = v*c*tp/1000.0                       # electron, closest approach at t=0
+        if zlim[0] <= z_e <= zlim[1]:
+            ax.plot(x0_um, z_e, 'o', color='red', ms=5, zorder=5)
+        ax.set_xlim(*xlim); ax.set_ylim(*zlim); ax.set_aspect('equal')
         ax.set_xlabel('x (µm)'); ax.set_ylabel('z (µm)')
-        ax.set_title(f't = {t_fs:+.2f} fs')
-        cb = fig.colorbar(pc, ax=ax, pad=0.02, fraction=0.03)
-        cb.set_label(r'$\log_{10}\,|E^{\rm ind}| / |E^{\rm ind}|_{\rm peak}$')
-        tag = os.path.basename(f).replace("slice_", "").replace(".npz", "")
+        ax.set_title(f't = {tp:+.2f} fs')
+        cb = fig.colorbar(im, ax=ax, pad=0.02, fraction=0.03)
+        cb.set_label(label)
+        tag = os.path.basename(f).split("_")[-1].replace(".npz", "")
         fig.savefig(os.path.join(outdir, "frames", f"f_{tag}.png"),
-                    dpi=130, bbox_inches='tight')
+                    dpi=dpi, bbox_inches='tight')
         plt.close(fig)
     print("frames written to", os.path.join(outdir, "frames"))
 
@@ -126,9 +169,8 @@ def eels_spectrum(outdir, emin=0.5, emax=4.0, ne=800, taper_frac=0.35):
       suppresses it; taper_frac=0 disables.
     """
     d = np.load(os.path.join(outdir, "eels_line.npz"))
-    t = d['t']; zl = d['z']; Ez = d['Ez']; v = float(d['v'])
-    n = np.count_nonzero(t) + 1
-    t, Ez = t[:n], Ez[:n]
+    zl = d['z']; v = float(d['v'])
+    t, Ez = _trim(d['t'], d['Ez'])
     t_c = float(d['t_center']) if 't_center' in d.files else 0.0
     if t_c == 0.0:
         print("  NOTE: no t_center in file (older run) -- spectrum phase may be "
@@ -194,9 +236,8 @@ def wire_spacetime(outdir, vg_ref=0.5):
               "wire-axis probe)")
         return
     d = np.load(f)
-    t = d['t']; x = d['x']; E = d['E']
-    n = np.count_nonzero(t) + 1
-    t, E = t[:n], E[:n]
+    x = d['x']
+    t, E = _trim(d['t'], d['E'])
     t_c = float(d['t_center']) if 't_center' in d.files else 0.0
     tp = (t - t_c)/c
 
@@ -207,7 +248,7 @@ def wire_spacetime(outdir, vg_ref=0.5):
     im = ax.imshow(L, aspect='auto', origin='lower', extent=ex,
                    cmap='inferno', vmin=vmax-3.0, vmax=vmax)
     # group-velocity reference from the excitation point
-    x0 = 0.36
+    x0 = run_info(outdir).get("x0", 360.0)/1000.0
     tt = np.linspace(0, tp.max(), 50)
     for sgn in (+1, -1):
         ax.plot(x0 + sgn*vg_ref*c*tt/1000.0, tt, 'w--', lw=1.0, alpha=0.7)
@@ -231,24 +272,27 @@ if __name__ == "__main__":
     ap.add_argument("outdir")
     ap.add_argument("--frames", action="store_true")
     ap.add_argument("--spectrum", action="store_true")
-    ap.add_argument("--zoom", type=float, default=0.60)
-    ap.add_argument("--t-center", type=float, default=2.0,
-                    help="fs of closest approach; frames are labelled "
-                         "relative to it, as in the paper")
-    ap.add_argument("--dyn-range", type=float, default=3.0,
-                    help="decades shown below the reference level")
-    ap.add_argument("--floor-margin", type=float, default=0.5,
-                    help="decades of headroom kept above the measured noise "
-                         "floor (0 disables the floor)")
+    ap.add_argument("--t-center", type=float, default=None,
+                    help="fs of closest approach (default: read from "
+                         "run_info.json; 2.0 for older runs)")
+    ap.add_argument("--scale", choices=["absolute", "relative"],
+                    default="absolute",
+                    help="absolute: log10|E| in V/nm (paper's movie); "
+                         "relative: normalised to the run peak")
+    ap.add_argument("--vmin", type=float, default=None,
+                    help="bottom of the colour scale (absolute default -6)")
     ap.add_argument("--vmax", type=float, default=None,
-                    help="set the top of the colour scale explicitly (log10); "
-                         "overrides the automatic reference level")
+                    help="top of the colour scale (absolute default -3.5)")
+    ap.add_argument("--dyn-range", type=float, default=3.0,
+                    help="decades shown in --scale relative")
+    ap.add_argument("--xlim", type=float, nargs=2, default=(-1.2, 1.2))
+    ap.add_argument("--zlim", type=float, nargs=2, default=(-0.8, 0.8))
     a = ap.parse_args()
     do_all = not (a.frames or a.spectrum)
     if a.frames or do_all:
-        make_frames(a.outdir, zoom=a.zoom, t_center_fs=a.t_center,
-                    dyn_range=a.dyn_range, fixed_vmax=a.vmax,
-                    floor_margin=a.floor_margin)
+        make_frames(a.outdir, t_center_fs=a.t_center, scale=a.scale,
+                    vmin=a.vmin, vmax=a.vmax, dyn_range=a.dyn_range,
+                    xlim=tuple(a.xlim), zlim=tuple(a.zlim))
     if a.spectrum or do_all:
         eels_spectrum(a.outdir)
         wire_spacetime(a.outdir)

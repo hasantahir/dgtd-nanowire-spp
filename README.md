@@ -23,7 +23,7 @@ Runs on CUDA via CuPy, with an automatic NumPy fallback.
 | wire | silver, radius **15 nm**, length **1.2 µm**, hemispherical caps |
 | permittivity | Drude, ħω_p = 9.17 eV, ħγ = 21 meV, ε_∞ = 1 |
 | electron | v = 0.4c (≈47 keV), impact parameter b = 5 nm, x₀ = 0.36 µm |
-| source | Gaussian charge, σ_e = 5 nm, **scattered-field** formulation |
+| source | Gaussian charge, σ_e = 5 nm, **scattered-field** formulation; starts 1.2 µm away, faded in over 5 fs |
 | basis | nodal DG, polynomial order p = 3 (4 supported) |
 | integrator | 5-stage low-storage Runge–Kutta (Carpenter–Kennedy) |
 | flux | upwind, vacuum impedances (ε_∞ = 1 in both media) |
@@ -37,6 +37,14 @@ Materials are assigned **element-wise** from the mesh's `silver` physical
 group. This matters: a per-node material mask puts a discontinuity *inside*
 elements, which a nodal basis cannot represent, and radiates spurious current
 from the metal surface.
+
+The electron starts 10 fs (1.2 µm) before closest approach and its field is
+faded in smoothly over the first 5 fs. An abrupt start with the electron
+240 nm away (the earlier default) kicks the whole wire at about 10⁻³ of the
+real excitation, which is as bright as the radiated wavefronts on the
+paper's colour scale. Some field on the wire before the electron arrives is
+physical: the approaching charge polarises the wire (the paper's movie
+shows it from about −13 fs).
 
 ---
 
@@ -58,14 +66,30 @@ the CPU, just slower.
 ```bash
 python scripts/check_setup.py          # verify imports, GPU, mesh
 python scripts/make_mesh.py            # build paper_mesh.msh (needs gmsh)
-python scripts/validate_run.py --fs 8  # short run + automatic physics checks
-bash   scripts/run.sh                  # full run (TOTAL_FS=80 recommended)
+python scripts/validate_run.py         # 13 fs run + automatic physics checks
+bash   scripts/run.sh                  # full run (TOTAL_FS=90 by default)
 python -m dgtd.postprocess out_DIR     # frames, spectrum, space-time maps
 ```
 
 `validate_run.py` exits non-zero unless the field is finite, bounded, peaks
-near the electron transit, does not grow afterwards, and stays localised on
-the wire. Run it before committing to a long job.
+at closest approach, does not grow afterwards, starts quietly and stays
+localised on the wire. It also compares the run with the paper's movie: the
+spacing of the radiated wavefronts (0.104 µm in the movie) and the speed of
+the plasmon front along the wire (about 0.5c). Run it before a long job.
+
+## Mesh resolution
+
+The electron passes 5 nm from the wire, close enough to excite its
+high-frequency surface plasmon (near ħω_p/√2 = 6.5 eV), which radiates. The
+concentric wavefronts in the paper's movie are spaced 0.104 µm in |E|, a
+wavelength of about 208 nm (≈ 6 eV). At p = 3 an element must be at most
+about λ/2.5 to carry such a wave across the domain, so `make_mesh.py` sets
+50 nm elements throughout the physical vacuum (`--vacuum-size`). The old
+150 nm target gave roughly one element per wavelength, which keeps about a
+quarter of the amplitude after 750 nm and scrambles the phase. The finer
+vacuum adds about two thirds more elements but does not change the time step,
+which is set by the small elements at the wire. Expect about 6–7 GB of GPU
+memory at fp64.
 
 ## Choosing the run length
 
@@ -79,7 +103,8 @@ Two timescales set the useful window:
   needs 2πħ/T ≪ 0.17 eV, i.e. **T ≳ 80 fs** (resolution 0.05 eV).
 
 A 25 fs run has 0.165 eV resolution — the same as the mode spacing — so it
-cannot distinguish real modes from ringing. Use `TOTAL_FS=80`.
+cannot distinguish real modes from ringing. Simulate at least 80 fs after
+closest approach; with the default 10 fs lead-in that is `TOTAL_FS=90`.
 
 Predicted mode energies for this geometry (fundamental n = 0 branch):
 
@@ -93,8 +118,12 @@ Predicted mode energies for this geometry (fundamental n = 0 branch):
 
 ## Reading the output
 
-* `frames/` — |E_ind| on the y ≈ 0 slice, fixed colour scale, time measured
-  from closest approach (the paper's convention).
+* `frames/` — |E_ind| on the plane y = 0, drawn like the paper's movie:
+  log₁₀|E_ind| in V/nm on a fixed range of −6 to −3.5, time measured from
+  closest approach. The near field of the wire saturates on purpose so that
+  the much weaker radiation is visible. `--scale relative` normalises to the
+  run peak instead. The snapshots are the DG polynomials evaluated on a 4 nm
+  grid (`--plane-dh`), not an interpolation between mesh nodes.
 * `wire_spacetime.png` — |E| on a line beside the wire vs time, the analogue of
   the paper's Fig. 2(f). **This is the cut that shows SPP propagation**:
   diagonal streaks at ≈ 0.5c, bending back at the end caps.
@@ -111,13 +140,15 @@ Predicted mode energies for this geometry (fundamental n = 0 branch):
 pytest -q
 ```
 
-Twenty regression tests covering the reference element (orthonormality,
+Regression tests covering the reference element (orthonormality,
 polynomial exactness, mass/volume, the **discrete divergence theorem**),
 geometric factors against an analytic affine map, face-node coincidence, and
 the **operator spectrum**. The spectral test is the important one: it asserts
 max Re(λ) ≤ 0, and it is what originally exposed a flux sign error that passed
 both flux-consistency and single-sample energy checks while still injecting
-energy.
+energy. Further tests check that point evaluation reproduces polynomials
+exactly anywhere inside an element, and the electron's Gaussian-charge field
+and fade-in.
 
 ## Performance
 
@@ -139,7 +170,9 @@ src/dgtd/
   dg_nodal3d.py   reference tetrahedron: Jacobi basis, Vandermonde, mass, LIFT
   dg_geom.py      geometric factors, face normals, surface Jacobians
   dg_connect.py   face-node connectivity (vmapM / vmapP)
-  solver.py       time integration, Drude ADE, electron source, recording
+  sampling.py     point location and exact evaluation of the DG solution
+  source.py       electron incident field (Gaussian charge) and fade-in
+  solver.py       time integration, Drude ADE, recording
   postprocess.py  frames, EELS spectrum, space-time maps
 scripts/          mesh generation, validation, setup check, run wrappers
 tests/            regression tests

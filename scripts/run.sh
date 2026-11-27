@@ -8,7 +8,12 @@
 #
 set -euo pipefail
 
-TOTAL_FS=${TOTAL_FS:-25.0}
+# Simulated time from the start. The electron passes the wire at T_CENTER
+# (default 10 fs, after a 5 fs fade-in); 80 fs after that resolves the
+# Fabry-Perot plasmon peaks to ~0.05 eV.
+TOTAL_FS=${TOTAL_FS:-90.0}
+T_CENTER=${T_CENTER:-10.0}
+RAMP_FS=${RAMP_FS:-5.0}
 SNAP_FS=${SNAP_FS:-0.25}
 CFL=${CFL:-0.3}
 MESH=${MESH:-paper_mesh.msh}
@@ -40,7 +45,9 @@ PY
       --total-fs "$TOTAL_FS" \
       --outdir   "$OUT" \
       --snap-fs  "$SNAP_FS" \
-      --cfl      "$CFL"
+      --cfl      "$CFL" \
+      --t-center "$T_CENTER" \
+      --ramp-fs  "$RAMP_FS"
 
   echo "--- post-processing ---"
   python -m dgtd.postprocess "$OUT"

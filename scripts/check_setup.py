@@ -26,9 +26,9 @@ for mod in ("numpy", "scipy", "matplotlib"):
 
 print("\n--- scipy pieces the solver actually uses ---")
 try:
-    from scipy.spatial import cKDTree           # trajectory sampling
-    from scipy.interpolate import griddata      # plotting
-    good("scipy.spatial.cKDTree + scipy.interpolate.griddata (needs qhull)")
+    from scipy.spatial import cKDTree           # point location for probes/snapshots
+    from scipy.special import erf               # Gaussian electron charge
+    good("scipy.spatial.cKDTree + scipy.special.erf")
 except Exception as e:
     bad(f"scipy qhull-backed pieces: {e}")
 
@@ -38,13 +38,17 @@ try:
     n = cupy.cuda.runtime.getDeviceCount()
     a = cupy.arange(10); s = int(a.sum())     # actually exercise the runtime
     good(f"cupy {cupy.__version__}, {n} device(s), test sum={s}")
+    from cupyx.scipy.special import erf as _cerf
+    _v = float(_cerf(cupy.asarray([1.0]))[0])
+    good(f"cupyx.scipy.special.erf available (erf(1) = {_v:.6f})")
 except Exception as e:
     print(f"  [note] cupy unavailable -> solver falls back to NumPy/CPU: {e}")
 
 print("\n--- solver modules ---")
 here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, here)
-for mod in ("dgtd.dg_nodal3d", "dgtd.dg_geom", "dgtd.dg_connect"):
+for mod in ("dgtd.dg_nodal3d", "dgtd.dg_geom", "dgtd.dg_connect",
+            "dgtd.sampling", "dgtd.source"):
     try:
         importlib.import_module(mod); good(f"{mod}.py")
     except Exception as e:

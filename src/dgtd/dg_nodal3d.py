@@ -163,41 +163,8 @@ def vandermonde2d(N, a, b):
             col += 1
     return V
 
-def build_lift(N, r, s, t, fmask):
-    """LIFT = M^{-1} @ (face mass), mapping face-node values to volume residual."""
-    Np = len(r)
-    Nfp = (N+1)*(N+2)//2
-    Emat = np.zeros((Np, 4*Nfp))
-    # face-local coordinates for each face -> 2D triangle (a,b)
-    face_coords = [
-        (r, s),            # f0: t=-1 -> use (r,s)
-        (r, t),            # f1: s=-1 -> use (r,t)
-        (s, t),            # f2: r+s+t=-1 -> use (s,t)
-        (s, t),            # f3: r=-1 -> use (s,t)
-    ]
-    for f in range(4):
-        idx = fmask[f]
-        u, v = face_coords[f][0][idx], face_coords[f][1][idx]
-        Vf = vandermonde2d(N, u, v)
-        massf = np.linalg.inv(Vf @ Vf.T)   # face mass on the triangle
-        Emat[idx, f*Nfp:(f+1)*Nfp] = massf
-    ref = build_reference(N)
-    LIFT = np.linalg.inv(ref['M']) @ Emat
-    return LIFT, Nfp
-
-def build_reference_full(N):
-    ref = build_reference(N)
-    fmask = face_masks(N, ref['r'], ref['s'], ref['t'])
-    # ensure each face has exactly Nfp nodes
-    Nfp = (N+1)*(N+2)//2
-    counts = [len(m) for m in fmask]
-    ref['fmask'] = fmask
-    ref['Nfp'] = Nfp
-    ref['face_counts'] = counts
-    return ref
-
 # ---------------------------------------------------------------------------
-# CORRECTED face integration with per-face barycentric 2D mapping
+# Face integration with per-face barycentric 2D mapping
 # ---------------------------------------------------------------------------
 _FACE_VERTS = [
     (np.array([-1,-1,-1.]),np.array([1,-1,-1.]),np.array([-1,1,-1.])),  # f0 t=-1
@@ -226,7 +193,15 @@ def face_2d_mass(N, r, s, t, fmask):
         out.append((mass2d, area))
     return out
 
-def build_reference_full(N):   # override the earlier definition
+def build_reference_full(N):
+    """
+    Assemble full reference-tetrahedron operators including LIFT.
+
+    Emat integrates over each reference face using its true reference area
+    (area = 2 on faces 0, 1, 3; area = 2*sqrt(3) on slanted face 2).
+    Consequently, physical surface scaling sJ = dS_phys / dS_ref MUST be
+    computed with UNIT reference face normals (see dg_geom.normals_surface).
+    """
     ref = build_reference(N)
     fmask = face_masks(N, ref['r'], ref['s'], ref['t'])
     Nfp = (N+1)*(N+2)//2

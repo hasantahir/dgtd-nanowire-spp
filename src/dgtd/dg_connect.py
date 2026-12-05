@@ -2,11 +2,12 @@
 dg_connect.py — Stage 2: face-node connectivity (vmapM, vmapP).
 For each face node of each element, find the coincident node in the neighboring
 element by coordinate matching. Boundary nodes map to themselves (vmapP=vmapM).
-Validated by coordinate-gap check in test_connect.py.
+Validated by coordinate-gap check in tests/test_operators.py.
 """
 import numpy as np
 
-def build_face_connectivity(EToV, x, y, z, fmask, Nfp, tol=1e-6):
+
+def build_face_connectivity(EToV, x, y, z, fmask, Nfp, tol=1e-6, chunk=50000):
     """
     EToV: (K,4) vertex indices per element (mesh connectivity, 0-indexed).
     x,y,z: (K,Np) physical node coords.
@@ -35,31 +36,44 @@ def build_face_connectivity(EToV, x, y, z, fmask, Nfp, tol=1e-6):
     EToE[e0,f0]=e1; EToF[e0,f0]=f1
     EToE[e1,f1]=e0; EToF[e1,f1]=f0
 
-    # --- node-level matching ---
-    Nfaces=4
-    vmapM = np.zeros((K, Nfaces, Nfp), dtype=int)
-    vmapP = np.zeros((K, Nfaces, Nfp), dtype=int)
-    # global index of node n in elem k is k*Np + n
-    for k in range(K):
-        for f in range(Nfaces):
-            idM = fmask[f]
-            vmapM[k,f,:] = k*Np + idM
-    # fill vmapP
-    for k in range(K):
-        for f in range(Nfaces):
-            kn = EToE[k,f]; fn = EToF[k,f]
-            idM = fmask[f]
-            gM = k*Np + idM
-            if kn==k and fn==f:
-                vmapP[k,f,:] = gM      # boundary: self
-                continue
-            idP = fmask[fn]
-            # coordinates on this face (minus side) and neighbor face (plus side)
-            xM=x[k,idM]; yM=y[k,idM]; zM=z[k,idM]
-            xP=x[kn,idP]; yP=y[kn,idP]; zP=z[kn,idP]
-            # match each minus node to nearest plus node
-            for i in range(Nfp):
-                d2=(xP-xM[i])**2+(yP-yM[i])**2+(zP-zM[i])**2
-                j=np.argmin(d2)
-                vmapP[k,f,i] = kn*Np + idP[j]
-    return vmapM.reshape(K,Nfaces*Nfp), vmapP.reshape(K,Nfaces*Nfp), EToE, EToF
+    # --- vectorised node-level matching ---
+    Nfaces = 4
+    fmask_arr = np.asarray(fmask, dtype=np.int64)          # (4, Nfp)
+    vmapM = (np.arange(K, dtype=np.int64)[:, None, None] * Np
+             + fmask_arr[None, :, :])                      # (K, 4, Nfp)
+    vmapP = vmapM.copy()
+
+    int_mask = ~((EToE == np.arange(K)[:, None])
+                 & (EToF == np.arange(Nfaces)[None, :]))
+    ek, ef = np.where(int_mask)
+    ekn = EToE[ek, ef]
+    efn = EToF[ek, ef]
+
+    max_d2 = 0.0
+    n_int = len(ek)
+    for start in range(0, n_int, chunk):
+        sl = slice(start, min(start + chunk, n_int))
+        k_ = ek[sl]; f_ = ef[sl]; kn_ = ekn[sl]; fn_ = efn[sl]
+        idM = fmask_arr[f_]                                # (M, Nfp)
+        idP = fmask_arr[fn_]                               # (M, Nfp)
+        xM = x[k_[:, None], idM]; yM = y[k_[:, None], idM]; zM = z[k_[:, None], idM]
+        xP = x[kn_[:, None], idP]; yP = y[kn_[:, None], idP]; zP = z[kn_[:, None], idP]
+        d2 = ((xM[:, :, None] - xP[:, None, :])**2
+              + (yM[:, :, None] - yP[:, None, :])**2
+              + (zM[:, :, None] - zP[:, None, :])**2)      # (M, Nfp, Nfp)
+        j = np.argmin(d2, axis=2)                          # (M, Nfp)
+        min_d2 = np.take_along_axis(d2, j[:, :, None], axis=2)[..., 0]
+        if min_d2.size:
+            max_d2 = max(max_d2, float(min_d2.max()))
+        matched_idP = np.take_along_axis(idP, j, axis=1)
+        vmapP[k_, f_, :] = kn_[:, None] * Np + matched_idP
+
+    coord_scale = max(1.0, float(np.max(np.abs(x))),
+                      float(np.max(np.abs(y))), float(np.max(np.abs(z))))
+    if np.sqrt(max_d2) > tol * coord_scale:
+        raise ValueError(
+            f"face-node connectivity mismatch: max node gap = {np.sqrt(max_d2):.3e} "
+            f"(tol * scale = {tol * coord_scale:.3e})"
+        )
+
+    return vmapM.reshape(K, Nfaces*Nfp), vmapP.reshape(K, Nfaces*Nfp), EToE, EToF

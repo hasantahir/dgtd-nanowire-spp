@@ -8,14 +8,16 @@
 #
 set -euo pipefail
 
-# Simulated time from the start. The electron passes the wire at T_CENTER
-# (default 10 fs, after a 5 fs fade-in); 80 fs after that resolves the
-# Fabry-Perot plasmon peaks to ~0.05 eV.
-TOTAL_FS=${TOTAL_FS:-90.0}
-T_CENTER=${T_CENTER:-10.0}
+# Simulated time from the start. Matches Zhao et al. SI Sec. S7.C (200 fs)
+# and Movie_DGTD.mp4 (~-14.5 fs lead-in). Field amplitude ring-down is
+# 2*hbar/gamma ~ 63 fs, so ~185 fs post-arrival cleanly resolves the 25-35 meV
+# Fabry-Perot peaks without heavy tapering.
+TOTAL_FS=${TOTAL_FS:-200.0}
+T_CENTER=${T_CENTER:-15.0}
 RAMP_FS=${RAMP_FS:-5.0}
 SNAP_FS=${SNAP_FS:-0.25}
-CFL=${CFL:-0.3}
+CFL=${CFL:-0.35}
+CLIP_PCT=${CLIP_PCT:-0.0}
 MESH=${MESH:-paper_mesh.msh}
 
 STAMP=$(date +%Y%m%d_%H%M%S)
@@ -46,6 +48,7 @@ PY
       --outdir   "$OUT" \
       --snap-fs  "$SNAP_FS" \
       --cfl      "$CFL" \
+      --clip-pct "$CLIP_PCT" \
       --t-center "$T_CENTER" \
       --ramp-fs  "$RAMP_FS"
 

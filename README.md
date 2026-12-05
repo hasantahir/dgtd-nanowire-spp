@@ -20,13 +20,13 @@ Runs on CUDA via CuPy, with an automatic NumPy fallback.
 
 | quantity | value |
 |---|---|
-| wire | silver, radius **15 nm**, length **1.2 µm**, hemispherical caps |
+| wire | silver, radius **15 nm**, total length **1.2 µm** (cylinder 1170 nm + hemispherical caps) |
 | permittivity | Drude, ħω_p = 9.17 eV, ħγ = 21 meV, ε_∞ = 1 |
-| electron | v = 0.4c (≈47 keV), impact parameter b = 5 nm, x₀ = 0.36 µm |
-| source | Gaussian charge, σ_e = 5 nm, **scattered-field** formulation; starts 1.2 µm away, faded in over 5 fs |
+| electron | v = 0.4c (≈47 keV), impact parameter b = 5 nm, x₀ = 0.36 µm (configurable via `--x0`, `--y0`, `--v`) |
+| source | Gaussian charge, σ_e = 5 nm, **scattered-field** formulation; starts 15 fs (1.8 µm) away, faded in over 5 fs |
 | basis | nodal DG, polynomial order p = 3 (4 supported) |
-| integrator | 5-stage low-storage Runge–Kutta (Carpenter–Kennedy) |
-| flux | upwind, vacuum impedances (ε_∞ = 1 in both media) |
+| integrator | 5-stage low-storage Runge–Kutta (Carpenter–Kennedy), strict CFL (`--clip-pct 0`) |
+| flux & BC | upwind vacuum flux + **3D CFS-UPML** absorbing layer + **Silver–Müller** outgoing outer wall |
 
 The grid carries only the **induced (scattered)** field. The electron's
 analytic incident field never enters the grid; it drives the Drude
@@ -66,9 +66,13 @@ the CPU, just slower.
 ```bash
 python scripts/check_setup.py          # verify imports, GPU, mesh
 python scripts/make_mesh.py            # build paper_mesh.msh (needs gmsh)
-python scripts/validate_run.py         # 13 fs run + automatic physics checks
-bash   scripts/run.sh                  # full run (TOTAL_FS=90 by default)
-python -m dgtd.postprocess out_DIR     # frames, spectrum, space-time maps
+python scripts/validate_run.py         # short run + automatic physics checks
+bash   scripts/run.sh                  # full 200 fs single-trajectory run
+python -m dgtd.postprocess out_DIR     # frames, physical EELS (eV^-1), space-time maps
+
+# Multi-trajectory x0 scan (reproduces Paper Figs. 2h-i and 3g-k):
+python scripts/run_scan.py paper_mesh.msh --outdir scan_out
+python -m dgtd.analysis scan_out
 ```
 
 `validate_run.py` exits non-zero unless the field is finite, bounded, peaks
@@ -95,16 +99,15 @@ memory at fp64.
 
 Two timescales set the useful window:
 
-* **Plasmon ring-down** ħ/γ ≈ **31 fs**. Truncating earlier leaves the mode
-  oscillating at the cut, producing Gibbs ringing and negative excursions in
-  Γ_EELS.
-* **Fabry–Pérot mode spacing.** With k_j = jπ/L and the cylinder dispersion,
-  consecutive modes near 2.5 eV are separated by ≈ 0.17 eV. Resolving them
-  needs 2πħ/T ≪ 0.17 eV, i.e. **T ≳ 80 fs** (resolution 0.05 eV).
-
-A 25 fs run has 0.165 eV resolution — the same as the mode spacing — so it
-cannot distinguish real modes from ringing. Simulate at least 80 fs after
-closest approach; with the default 10 fs lead-in that is `TOTAL_FS=90`.
+* **Plasmon field ring-down.** The Drude damping rate ħγ = 21 meV is the
+  *energy* decay rate, so the electric field amplitude decays as exp(−γt/2)
+  with 1/e lifetime 2ħ/γ ≈ **63 fs** (≈40–53 fs including radiative cap
+  losses, corresponding to the 25–35 meV FWHM in SI Fig. S5d). Truncating
+  at 80 fs leaves ~20% of the field still ringing.
+* **Spectral resolution.** Resolving the 25–35 meV peak widths cleanly
+  without heavy window tapering requires **T ≈ 200 fs** (matching Zhao
+  *et al.* SI Sec. S7.C and `Movie_DGTD.mp4`, which runs from −14.5 fs to
+  +184.4 fs). With the default 15 fs lead-in that is `TOTAL_FS=200`.
 
 Predicted mode energies for this geometry (fundamental n = 0 branch):
 
@@ -127,12 +130,17 @@ Predicted mode energies for this geometry (fundamental n = 0 branch):
 * `wire_spacetime.png` — |E| on a line beside the wire vs time, the analogue of
   the paper's Fig. 2(f). **This is the cut that shows SPP propagation**:
   diagonal streaks at ≈ 0.5c, bending back at the end caps.
-* `eels_spacetime.png` — field along the electron trajectory. Runs along **z**,
-  so a vertical stripe near z = 0 is geometric and says nothing about
-  propagation.
-* `eels_spectrum.png` — Γ_EELS(ω). It is a loss probability, so it must be
-  **non-negative**; a symmetric negative swing means the coupling efficiency
-  has been phase-rotated (usually a time-origin error).
+* `eels_spacetime.png` — signed E_z^ind(z, t) along the electron trajectory
+  with the electron line z = vt (Paper Fig. 2e / SI Fig. S8a).
+* `electron_field.png` — E_z^ind(z_e(t), t) acting on the moving electron
+  with the return-time marker t₁ + t₂ (Paper Eq. 8 / SI Fig. S8b–c).
+* `eels_spectrum.png` — physical Γ_EELS(E) in **eV⁻¹** from 0.05 to 7.5 eV
+  (covering j = 1 near 0.3 eV through the higher-order azimuthal modes below
+  ħω_p/√2 = 6.48 eV). It is a loss probability, so it must be **non-negative**;
+  a symmetric negative swing means the coupling efficiency has been
+  phase-rotated (usually a time-origin error).
+* `scan_out/fig2h_*.png`, `fig2i_*.png`, `fig3g_*.png`–`fig3k_*.png` —
+  multi-trajectory scan maps produced by `python -m dgtd.analysis scan_out`.
 
 ## Tests
 
@@ -168,13 +176,15 @@ insphere statistics; aim for a minimum above ~1.5 nm.
 ```
 src/dgtd/
   dg_nodal3d.py   reference tetrahedron: Jacobi basis, Vandermonde, mass, LIFT
-  dg_geom.py      geometric factors, face normals, surface Jacobians
-  dg_connect.py   face-node connectivity (vmapM / vmapP)
+  dg_geom.py      geometric factors, unit-normal surface Jacobians, tet orientation
+  dg_connect.py   vectorised face-node connectivity (vmapM / vmapP)
+  pml.py          3D CFS-UPML absorbing layer (faces, edges, corners)
   sampling.py     point location and exact evaluation of the DG solution
   source.py       electron incident field (Gaussian charge) and fade-in
-  solver.py       time integration, Drude ADE, recording
-  postprocess.py  frames, EELS spectrum, space-time maps
-scripts/          mesh generation, validation, setup check, run wrappers
+  solver.py       time integration, Drude ADE, CFS-UPML, Silver–Müller BC, probes
+  postprocess.py  single-run frames, physical EELS (eV⁻¹), space-time maps
+  analysis.py     analytical cylinder dispersion, return/round-trip times, Fig. 2h-i & 3g-k
+scripts/          mesh generation, validation, multi-x0 scan, setup check, run wrappers
 tests/            regression tests
 ```
 

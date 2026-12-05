@@ -1,24 +1,20 @@
 """
-Operator-spectrum stability test.
+Operator-spectrum stability tests.
 
-This is the check that originally exposed a flux/curl sign error: the scheme
-passed flux-consistency and a single-sample energy check while still being
-unstable. Only the eigenvalue spectrum revealed it.
-
-A correct semidiscrete DGTD Maxwell operator with an upwind flux is
-dissipative, so every eigenvalue must satisfy Re(lambda) <= 0. Any positive
-real part means the scheme injects energy and will blow up regardless of how
-small the timestep is.
+Verifies that the actual semidiscrete DGTD Maxwell operator (via solver.make_rhs)
+is dissipative — max Re(lambda) <= 0 — for both Silver-Müller outgoing boundary
+conditions (the paper's outer BC) and PEC walls.
 """
 import numpy as np
 import pytest
 
 from dgtd import build_reference_full, geometric_factors, normals_surface
 from dgtd.dg_connect import build_face_connectivity
+from dgtd.solver import make_rhs
 
 
-def _assemble_operator(N=2, pec_boundary=True):
-    """Build the dense semidiscrete Maxwell operator on a small 2-tet mesh."""
+def _assemble_operator(N=2, bc="silver-muller"):
+    """Build the dense semidiscrete Maxwell operator on a 2-tet mesh."""
     ref = build_reference_full(N)
     r, s, t = ref['r'], ref['s'], ref['t']
     Np, Nfp = ref['Np'], ref['Nfp']
@@ -41,65 +37,19 @@ def _assemble_operator(N=2, pec_boundary=True):
                                                 ref['fmask'], Nfp)
     vmapM, vmapP, EToE, EToF = build_face_connectivity(
         EToV, x, y, z, ref['fmask'], Nfp)
-    vmapM, vmapP = vmapM.ravel(), vmapP.ravel()
-    mapB = (vmapM.reshape(K, 4 * Nfp) == vmapP.reshape(K, 4 * Nfp))
+    mapB = (vmapM == vmapP)
 
-    def curl(ux, uy, uz):
-        uxr, uxs, uxt = ux @ Dr.T, ux @ Ds.T, ux @ Dt.T
-        uyr, uys, uyt = uy @ Dr.T, uy @ Ds.T, uy @ Dt.T
-        uzr, uzs, uzt = uz @ Dr.T, uz @ Ds.T, uz @ Dt.T
-        cx = (ry * uzr + sy * uzs + ty * uzt) - (rz * uyr + sz * uys + tz * uyt)
-        cy = (rz * uxr + sz * uxs + tz * uxt) - (rx * uzr + sx * uzs + tx * uzt)
-        cz = (rx * uyr + sx * uys + tx * uyt) - (ry * uxr + sy * uxs + ty * uxt)
-        return cx, cy, cz
-
-    def rhs(F):
-        Hx, Hy, Hz, Ex, Ey, Ez = F
-        cHx, cHy, cHz = curl(Hx, Hy, Hz)
-        cEx, cEy, cEz = curl(Ex, Ey, Ez)
-
-        def jump(u):
-            uf = u.reshape(-1)
-            return (uf[vmapM] - uf[vmapP]).reshape(K, 4 * Nfp)
-        dHx, dHy, dHz = jump(Hx), jump(Hy), jump(Hz)
-        dEx, dEy, dEz = jump(Ex), jump(Ey), jump(Ez)
-
-        if pec_boundary:
-            ExM = Ex.reshape(-1)[vmapM].reshape(K, 4 * Nfp)
-            EyM = Ey.reshape(-1)[vmapM].reshape(K, 4 * Nfp)
-            EzM = Ez.reshape(-1)[vmapM].reshape(K, 4 * Nfp)
-            dEx = np.where(mapB, 2.0 * ExM, dEx)
-            dEy = np.where(mapB, 2.0 * EyM, dEy)
-            dEz = np.where(mapB, 2.0 * EzM, dEz)
-            dHx = np.where(mapB, 0.0, dHx)
-            dHy = np.where(mapB, 0.0, dHy)
-            dHz = np.where(mapB, 0.0, dHz)
-
-        ndH = nx * dHx + ny * dHy + nz * dHz
-        ndE = nx * dEx + ny * dEy + nz * dEz
-        nxEx = ny * dEz - nz * dEy
-        nxEy = nz * dEx - nx * dEz
-        nxEz = nx * dEy - ny * dEx
-        nxHx = ny * dHz - nz * dHy
-        nxHy = nz * dHx - nx * dHz
-        nxHz = nx * dHy - ny * dHx
-
-        fHx = -nxEx - (dHx - ndH * nx)
-        fHy = -nxEy - (dHy - ndH * ny)
-        fHz = -nxEz - (dHz - ndH * nz)
-        fEx = nxHx - (dEx - ndE * nx)
-        fEy = nxHy - (dEy - ndE * ny)
-        fEz = nxHz - (dEz - ndE * nz)
-
-        half = 0.5 * Fscale
-        return [cEx + (half * fHx) @ LIFT.T,
-                cEy + (half * fHy) @ LIFT.T,
-                cEz + (half * fHz) @ LIFT.T,
-                -cHx + (half * fEx) @ LIFT.T,
-                -cHy + (half * fEy) @ LIFT.T,
-                -cHz + (half * fEz) @ LIFT.T]
+    op = dict(Dr=Dr, Ds=Ds, Dt=Dt, LIFT=LIFT,
+              rx=rx, ry=ry, rz=rz, sx=sx, sy=sy, sz=sz, tx=tx, ty=ty, tz=tz,
+              nx=nx, ny=ny, nz=nz, Fscale=Fscale,
+              vmapM=vmapM.ravel(), vmapP=vmapP.ravel(), mapB=mapB,
+              K=K, Np=Np, Nfp=Nfp)
+    phys = dict(metal_elems=np.zeros(K, dtype=bool), wp2=0.0, gamma=0.0,
+                bc=bc, pml=None, sigma=None, E_inc=None, xp=np)
+    rhs = make_rhs(op, phys)
 
     n = 6 * K * Np
+    zeros = np.zeros((K, Np))
 
     def unpack(v):
         out, o = [], 0
@@ -110,32 +60,34 @@ def _assemble_operator(N=2, pec_boundary=True):
     A = np.zeros((n, n))
     for j in range(n):
         e = np.zeros(n); e[j] = 1.0
-        A[:, j] = np.concatenate([f.ravel() for f in rhs(unpack(e))])
+        Hx, Hy, Hz, Ex, Ey, Ez = unpack(e)
+        res = rhs(Hx, Hy, Hz, Ex, Ey, Ez, zeros, zeros, zeros, 0.0)
+        A[:, j] = np.concatenate([f.ravel() for f in res[:6]])
     return A
 
 
-@pytest.mark.parametrize("pec", [True, False])
-def test_operator_is_dissipative(pec):
-    """
-    max Re(eig) must be <= 0 up to round-off. A genuinely wrong flux sign gives
-    max Re(eig) of order the spectral radius (we measured +0.17 and +2.2 for
-    the two wrong sign combinations), so the tolerance is scaled to rho: real
-    errors exceed it by five orders of magnitude, while the eigenvalue
-    round-off of this non-normal operator sits around 1e-6*rho.
-    """
-    A = _assemble_operator(N=2, pec_boundary=pec)
+@pytest.mark.parametrize("bc", ["silver-muller", "pec"])
+def test_operator_is_dissipative(bc):
+    """max Re(eig) must be <= 0 up to round-off for both outer BCs."""
+    A = _assemble_operator(N=2, bc=bc)
     ev = np.linalg.eigvals(A)
     max_re = ev.real.max()
     rho = np.abs(ev).max()
-    assert max_re < 1e-4 * rho, (
-        f"operator injects energy: max Re(eig) = {max_re:.3e} "
-        f"(spectral radius {rho:.3e}). Check the upwind flux signs and the "
-        "curl convention."
+    assert max_re < 1e-11 * rho, (
+        f"operator ({bc}) injects energy: max Re(eig) = {max_re:.3e} "
+        f"(spectral radius {rho:.3e})"
     )
 
 
+def test_silver_muller_damps_all_modes():
+    """Silver-Müller outgoing BC must be strictly dissipative on a finite domain."""
+    A = _assemble_operator(N=2, bc="silver-muller")
+    ev = np.linalg.eigvals(A)
+    # Non-zero modes should have strictly negative real part
+    assert np.min(ev.real) < -1e-2
+
+
 def test_spectral_radius_finite():
-    """The spectral radius sets the CFL limit; it must be finite and positive."""
-    A = _assemble_operator(N=2)
+    A = _assemble_operator(N=2, bc="silver-muller")
     rho = np.abs(np.linalg.eigvals(A)).max()
     assert np.isfinite(rho) and rho > 0

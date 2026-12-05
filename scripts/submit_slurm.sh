@@ -36,10 +36,13 @@ SCRATCH=${SLURM_SUBMIT_DIR}/out_${SLURM_JOB_ID}
 mkdir -p "$SCRATCH"
 
 srun python -m dgtd.solver paper_mesh.msh \
-     --total-fs 90.0 \
+     --total-fs 200.0 \
+     --t-center 15.0 \
+     --ramp-fs 5.0 \
      --outdir "$SCRATCH" \
      --snap-fs 0.25 \
-     --cfl 0.3
+     --cfl 0.35 \
+     --clip-pct 0.0
 
 # post-process on the same node (CPU work, cheap)
 python -m dgtd.postprocess "$SCRATCH"

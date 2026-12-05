@@ -1,31 +1,34 @@
 """
-ho_solver_gpu.py — GPU (CuPy) high-order nodal DGTD for aloof-electron SPP
-excitation on a silver nanowire.  Zhao et al., PRB 113, 085425 (2026).
+solver.py — GPU (CuPy) / CPU (NumPy) high-order nodal DGTD solver for
+swift-electron SPP excitation on a silver nanowire.
+Zhao et al., Phys. Rev. B 113, 085425 (2026).
 
-Runs on CUDA via CuPy; falls back to NumPy automatically if CuPy is absent
-(so you can smoke-test on a login node before submitting).
-
-Formulation (unchanged, already validated):
+Formulation:
   - element-wise Drude materials from the mesh "silver" physical group
-  - scattered-field: analytic incident field drives the ADE inside metal only
-  - upwind flux, vacuum impedances (eps_inf = 1)
-  - CFL: dt = C_CFL * min(r_insphere) / (N+1)^2
+  - scattered-field: analytic Gaussian-charge incident field drives the Drude
+    ADE inside the metal only (keeps vacuum background at exact zero)
+  - upwind flux with vacuum impedances (eps_inf = 1 in both media)
+  - 3D CFS-UPML absorbing layer + Silver-Müller outgoing outer boundary
+    (legacy isotropic sponge and PEC outer wall retained as CLI options)
+  - strict CFL from true minimum insphere (clip_pct = 0 by default)
+  - 5-stage 4th-order low-storage Runge-Kutta (Carpenter-Kennedy)
 
 Output (all in --outdir):
   plane_XXXXXXX.npz   |E_ind| on a regular grid in the plane y = PLANE_Y,
-                      obtained by evaluating the DG polynomials at the grid
-                      points (no interpolation between mesh nodes)
-  plane_coords.npz    the grid axes
-  eels_line.npz       Ez_ind evaluated exactly along the electron trajectory
+                      evaluated from the DG polynomials (omitted with --no-snaps)
+  plane_coords.npz    the snapshot grid axes
+  eels_line.npz       Ez_ind evaluated along the electron trajectory strictly
+                      inside the physical domain (excluding the PML)
   wire_line.npz       |E_ind| evaluated along a line parallel to the wire
-  run_info.json       parameters needed by the post-processing (t_center, ...)
-
-Source: Gaussian electron charge (paper Supplemental S7), started far from
-the wire and faded in smoothly, so the start-up does not ring the wire. See
-source.py for the numbers.
+  nearfield_probe.npz Ez_ind at r_s = (x0, y0, zs) near the wire surface (Fig. 2i)
+  run_info.json       parameters needed by post-processing and scan analysis
 """
+import argparse
+import json
+import os
+import sys
+import time
 import numpy as np
-import time, os, sys, argparse, json
 
 # ---------------------------------------------------------------- GPU backend
 try:
@@ -35,58 +38,76 @@ except Exception:
     import numpy as xp
     GPU = False
 
+
 def to_cpu(a):
     return xp.asnumpy(a) if GPU else np.asarray(a)
 
-def _dtype():
-    return xp.float32 if FP32 else xp.float64
 
 from .dg_nodal3d import build_reference_full
-from .dg_geom import geometric_factors, normals_surface
+from .dg_geom import geometric_factors, normals_surface, orient_tets
 from .dg_connect import build_face_connectivity
+from .pml import CFSUPML, build_pml_profiles
 from .sampling import PointSampler
 from .source import make_incident_field
 
-# ---------------------------------------------------------------- parameters
-ORDER       = 3
-R_WIRE      = 15.0
-L_WIRE      = 1200.0
-SRC_V       = 0.4
-SRC_B       = 5.0
-SRC_X0      = 360.0
-SRC_Y0      = R_WIRE + SRC_B          # 20 nm
-SIGMA_E     = 5.0
-Q_AMP       = -1.0                    # electron charge, units of e
-SRC_PROFILE = "gaussian"              # paper's Gaussian charge ("plummer" = old)
-T_CENTER_FS = 10.0                    # closest approach; electron starts
-                                      # v*T = 1.2 um away
-RAMP_FS     = 5.0                     # smooth fade-in of the incident field.
-                                      # Together these cut the start-up kick
-                                      # ~300x relative to the old 2 fs abrupt
-                                      # start (see source.py)
-E_UNIT_V_PER_NM = 1.439964547         # e/(4 pi eps0 nm^2) in V/nm
-C_CFL       = 0.3
-PML_NM      = 300.0                   # absorber thickness, matches make_mesh.py
-SIGMA_MAX   = 0.15                    # sponge strength at the outer boundary
-PLANE_Y     = 0.0                     # snapshot plane (contains the wire axis)
-PLANE_DH    = 4.0                     # snapshot grid spacing, nm
-REC_EVERY   = 20                      # record Ez along the trajectory every Nth
-                                      # step (Nyquist at 4 eV needs ~fs/100, so
-                                      # this is safe and removes 95% of the
-                                      # GPU->CPU syncs that throttle the loop)
-FP32        = False                   # True: ~30x faster on consumer/RTX cards
-                                      # (fp64 is 1/32 rate). Verify EELS peaks
-                                      # against a short fp64 run before trusting.
+# ---------------------------------------------------------------- defaults
+ORDER           = 3
+R_WIRE          = 15.0
+L_WIRE          = 1200.0
+SRC_V           = 0.4
+SRC_B           = 5.0
+SRC_X0          = 360.0
+SRC_Y0          = R_WIRE + SRC_B          # 20 nm (aloof; 0 for penetrating)
+SIGMA_E         = 5.0
+Q_AMP           = -1.0                    # electron charge, units of e
+SRC_PROFILE     = "gaussian"              # paper's Gaussian charge ("plummer" = old)
+T_CENTER_FS     = 15.0                    # matches Movie_DGTD.mp4 (~-14.5 fs start)
+RAMP_FS         = 5.0                     # smooth C2 fade-in of the incident field
+TOTAL_FS        = 200.0                   # matches paper SI Sec. S7.C (200 fs)
+E_UNIT_V_PER_NM = 1.439964547             # e / (4 pi eps0 nm^2) in V/nm
+C_CFL           = 0.35
+PML_NM          = 300.0                   # absorber thickness, matches make_mesh.py
+PML_SIGMA_MAX   = 0.09                    # UPML cubic peak conductivity (nm^-1)
+PML_ALPHA       = 5e-4                    # CFS shift (nm^-1) to prevent DC drift
+SPONGE_SIGMA    = 0.15                    # legacy isotropic sponge peak (nm^-1)
+PLANE_Y         = 0.0                     # snapshot plane (contains the wire axis)
+PLANE_DH        = 4.0                     # snapshot grid spacing, nm
+NEARFIELD_ZS    = 30.0                    # z_s for Fig. 2(i) probe (R < z_s < 2pi c/wp)
+REC_EVERY       = 20                      # record line probes every Nth step
+FP32            = False                   # True: fast on consumer RTX cards
 
 c_phys = 299.792458
 hbar   = 6.582119569e-16
 fs     = 1e-15
-WP2    = (((9.17  / hbar) * fs) / c_phys)**2
+WP2    = (((9.17  / hbar) * fs) / c_phys) ** 2
 GAMMA  =  ((0.021 / hbar) * fs) / c_phys
+
+# Exact rational Carpenter-Kennedy 5-stage 4th-order low-storage RK coefficients
+RK4A = [
+    0.0,
+    -567301805773.0 / 1357537059087.0,
+    -2404267990393.0 / 2016746695238.0,
+    -3550918686646.0 / 2091501179385.0,
+    -1275806237668.0 / 842570457699.0,
+]
+RK4B = [
+    1432997174477.0 / 9575080441755.0,
+    5161836677717.0 / 13612068292357.0,
+    1720146321549.0 / 2090206949498.0,
+    3134564353537.0 / 4481467310338.0,
+    2277821191437.0 / 14882151754819.0,
+]
+RK4C = [
+    0.0,
+    1432997174477.0 / 9575080441755.0,
+    2526269341429.0 / 6820363962896.0,
+    2006345519317.0 / 3224310063776.0,
+    2802321613138.0 / 2924317926251.0,
+]
 
 
 # ---------------------------------------------------------------- mesh input
-def read_tets(path):
+def read_tets(path, L_wire=L_WIRE, R_wire=R_WIRE):
     """Nodes (um->nm), tets, and ELEMENT-WISE metal mask from 'silver' group."""
     import gmsh
     gmsh.initialize()
@@ -119,10 +140,13 @@ def read_tets(path):
     if not found:
         print("WARNING: no 'silver' physical group; falling back to centroid test")
         c = node_coords[EToV].mean(axis=1)
-        r2 = c[:,1]**2 + c[:,2]**2
-        metal = (((np.abs(c[:,0]) <= L_WIRE/2) & (r2 <= R_WIRE**2))
-                 | (((c[:,0]+L_WIRE/2)**2 + r2) <= R_WIRE**2)
-                 | (((c[:,0]-L_WIRE/2)**2 + r2) <= R_WIRE**2))
+        r2 = c[:, 1] ** 2 + c[:, 2] ** 2
+        half_cyl = max(0.0, L_wire / 2.0 - R_wire)
+        metal = (
+            ((np.abs(c[:, 0]) <= half_cyl) & (r2 <= R_wire ** 2))
+            | (((c[:, 0] + half_cyl) ** 2 + r2) <= R_wire ** 2)
+            | (((c[:, 0] - half_cyl) ** 2 + r2) <= R_wire ** 2)
+        )
     return node_coords, EToV, metal
 
 
@@ -130,13 +154,13 @@ def build_nodes_highorder(VX, EToV, ref):
     r, s, t = ref['r'], ref['s'], ref['t']
     V0 = VX[EToV[:, 0]]; V1 = VX[EToV[:, 1]]
     V2 = VX[EToV[:, 2]]; V3 = VX[EToV[:, 3]]
-    a1 = 0.5*(1+r)[None, :, None]
-    a2 = 0.5*(1+s)[None, :, None]
-    a3 = 0.5*(1+t)[None, :, None]
-    X = (V0[:, None, :] + a1*(V1-V0)[:, None, :]
-                        + a2*(V2-V0)[:, None, :]
-                        + a3*(V3-V0)[:, None, :])
-    return X[:,:,0].copy(), X[:,:,1].copy(), X[:,:,2].copy()
+    a1 = 0.5 * (1 + r)[None, :, None]
+    a2 = 0.5 * (1 + s)[None, :, None]
+    a3 = 0.5 * (1 + t)[None, :, None]
+    X = (V0[:, None, :] + a1 * (V1 - V0)[:, None, :]
+                        + a2 * (V2 - V0)[:, None, :]
+                        + a3 * (V3 - V0)[:, None, :])
+    return X[:, :, 0].copy(), X[:, :, 1].copy(), X[:, :, 2].copy()
 
 
 # ---------------------------------------------------------------- GPU kernels
@@ -153,151 +177,210 @@ def make_rhs(op, phys):
     m       = phys['metal_elems']
     wp2     = phys['wp2']
     gam     = phys['gamma']
-    sigma   = phys['sigma']
+    bc      = phys.get('bc', 'silver-muller')
+    pml     = phys.get('pml', None)
+    sigma   = phys.get('sigma', None)
     E_inc   = phys['E_inc']
+    xp_mod  = phys.get('xp', xp)
 
     def curl(ux, uy, uz):
-        uxr, uxs, uxt = ux@DrT, ux@DsT, ux@DtT
-        uyr, uys, uyt = uy@DrT, uy@DsT, uy@DtT
-        uzr, uzs, uzt = uz@DrT, uz@DsT, uz@DtT
-        cx = (ry*uzr+sy*uzs+ty*uzt) - (rz*uyr+sz*uys+tz*uyt)
-        cy = (rz*uxr+sz*uxs+tz*uxt) - (rx*uzr+sx*uzs+tx*uzt)
-        cz = (rx*uyr+sx*uys+tx*uyt) - (ry*uxr+sy*uxs+ty*uxt)
+        uxr, uxs, uxt = ux @ DrT, ux @ DsT, ux @ DtT
+        uyr, uys, uyt = uy @ DrT, uy @ DsT, uy @ DtT
+        uzr, uzs, uzt = uz @ DrT, uz @ DsT, uz @ DtT
+        cx = (ry * uzr + sy * uzs + ty * uzt) - (rz * uyr + sz * uys + tz * uyt)
+        cy = (rz * uxr + sz * uxs + tz * uxt) - (rx * uzr + sx * uzs + tx * uzt)
+        cz = (rx * uyr + sx * uys + tx * uyt) - (ry * uxr + sy * uxs + ty * uxt)
         return cx, cy, cz
 
-    def rhs(Hx,Hy,Hz, Ex,Ey,Ez, Jx,Jy,Jz, t_sim):
-        cHx,cHy,cHz = curl(Hx,Hy,Hz)
-        cEx,cEy,cEz = curl(Ex,Ey,Ez)
+    def rhs(Hx, Hy, Hz, Ex, Ey, Ez, Jx, Jy, Jz, t_sim, pml_aux=None):
+        cHx, cHy, cHz = curl(Hx, Hy, Hz)
+        cEx, cEy, cEz = curl(Ex, Ey, Ez)
 
         def jump(u):
             uf = u.reshape(-1)
-            return (uf[vmapM]-uf[vmapP]).reshape(K, 4*Nfp)
-        dHx,dHy,dHz = jump(Hx), jump(Hy), jump(Hz)
-        dEx_,dEy_,dEz_ = jump(Ex), jump(Ey), jump(Ez)
+            return (uf[vmapM] - uf[vmapP]).reshape(K, 4 * Nfp)
 
-        # PEC exterior wall: [E]=2E^-, [H]=0
-        ExM = Ex.reshape(-1)[vmapM].reshape(K,4*Nfp)
-        EyM = Ey.reshape(-1)[vmapM].reshape(K,4*Nfp)
-        EzM = Ez.reshape(-1)[vmapM].reshape(K,4*Nfp)
-        dEx_ = xp.where(mapB, 2.0*ExM, dEx_)
-        dEy_ = xp.where(mapB, 2.0*EyM, dEy_)
-        dEz_ = xp.where(mapB, 2.0*EzM, dEz_)
-        dHx  = xp.where(mapB, 0.0, dHx)
-        dHy  = xp.where(mapB, 0.0, dHy)
-        dHz  = xp.where(mapB, 0.0, dHz)
+        dHx, dHy, dHz = jump(Hx), jump(Hy), jump(Hz)
+        dEx_, dEy_, dEz_ = jump(Ex), jump(Ey), jump(Ez)
 
-        ndH = nx*dHx + ny*dHy + nz*dHz
-        ndE = nx*dEx_ + ny*dEy_ + nz*dEz_
-        nxEx = ny*dEz_-nz*dEy_; nxEy = nz*dEx_-nx*dEz_; nxEz = nx*dEy_-ny*dEx_
-        nxHx = ny*dHz -nz*dHy ; nxHy = nz*dHx -nx*dHz ; nxHz = nx*dHy -ny*dHx
+        # Exterior boundary condition:
+        #   silver-muller : outgoing wave (E^+ = 0, H^+ = 0 -> [E] = E^-, [H] = H^-)
+        #   pec           : perfectly conducting wall ([E] = 2 E^-, [H] = 0)
+        ExM = Ex.reshape(-1)[vmapM].reshape(K, 4 * Nfp)
+        EyM = Ey.reshape(-1)[vmapM].reshape(K, 4 * Nfp)
+        EzM = Ez.reshape(-1)[vmapM].reshape(K, 4 * Nfp)
+        if bc == 'silver-muller':
+            HxM = Hx.reshape(-1)[vmapM].reshape(K, 4 * Nfp)
+            HyM = Hy.reshape(-1)[vmapM].reshape(K, 4 * Nfp)
+            HzM = Hz.reshape(-1)[vmapM].reshape(K, 4 * Nfp)
+            dEx_ = xp_mod.where(mapB, ExM, dEx_)
+            dEy_ = xp_mod.where(mapB, EyM, dEy_)
+            dEz_ = xp_mod.where(mapB, EzM, dEz_)
+            dHx  = xp_mod.where(mapB, HxM, dHx)
+            dHy  = xp_mod.where(mapB, HyM, dHy)
+            dHz  = xp_mod.where(mapB, HzM, dHz)
+        elif bc == 'pec':
+            dEx_ = xp_mod.where(mapB, 2.0 * ExM, dEx_)
+            dEy_ = xp_mod.where(mapB, 2.0 * EyM, dEy_)
+            dEz_ = xp_mod.where(mapB, 2.0 * EzM, dEz_)
+            dHx  = xp_mod.where(mapB, 0.0, dHx)
+            dHy  = xp_mod.where(mapB, 0.0, dHy)
+            dHz  = xp_mod.where(mapB, 0.0, dHz)
+        else:
+            raise ValueError(f"unknown outer boundary condition {bc!r}")
 
-        fHx = -nxEx - (dHx-ndH*nx)
-        fHy = -nxEy - (dHy-ndH*ny)
-        fHz = -nxEz - (dHz-ndH*nz)
-        fEx =  nxHx - (dEx_-ndE*nx)
-        fEy =  nxHy - (dEy_-ndE*ny)
-        fEz =  nxHz - (dEz_-ndE*nz)
+        ndH = nx * dHx + ny * dHy + nz * dHz
+        ndE = nx * dEx_ + ny * dEy_ + nz * dEz_
+        nxEx = ny * dEz_ - nz * dEy_
+        nxEy = nz * dEx_ - nx * dEz_
+        nxEz = nx * dEy_ - ny * dEx_
+        nxHx = ny * dHz - nz * dHy
+        nxHy = nz * dHx - nx * dHz
+        nxHz = nx * dHy - ny * dHx
 
-        half = 0.5*Fscale
-        dHx_ =  cEx + (half*fHx)@LIFTT
-        dHy_ =  cEy + (half*fHy)@LIFTT
-        dHz_ =  cEz + (half*fHz)@LIFTT
-        dEx  = -cHx + (half*fEx)@LIFTT
-        dEy  = -cHy + (half*fEy)@LIFTT
-        dEz  = -cHz + (half*fEz)@LIFTT
+        fHx = -nxEx - (dHx - ndH * nx)
+        fHy = -nxEy - (dHy - ndH * ny)
+        fHz = -nxEz - (dHz - ndH * nz)
+        fEx =  nxHx - (dEx_ - ndE * nx)
+        fEy =  nxHy - (dEy_ - ndE * ny)
+        fEz =  nxHz - (dEz_ - ndE * nz)
+
+        half = 0.5 * Fscale
+        dHx_ =  cEx + (half * fHx) @ LIFTT
+        dHy_ =  cEy + (half * fHy) @ LIFTT
+        dHz_ =  cEz + (half * fHz) @ LIFTT
+        dEx  = -cHx + (half * fEx) @ LIFTT
+        dEy  = -cHy + (half * fEy) @ LIFTT
+        dEz  = -cHz + (half * fEz) @ LIFTT
 
         # Drude ADE on metal ELEMENTS, driven by the total in-metal field
-        Eix, Eiy, Eiz = E_inc(t_sim)
-        dJx = xp.zeros_like(Jx); dJy = xp.zeros_like(Jy); dJz = xp.zeros_like(Jz)
-        dJx[m] = wp2*(Ex[m]+Eix) - gam*Jx[m]
-        dJy[m] = wp2*(Ey[m]+Eiy) - gam*Jy[m]
-        dJz[m] = wp2*(Ez[m]+Eiz) - gam*Jz[m]
-        dEx[m] -= Jx[m]; dEy[m] -= Jy[m]; dEz[m] -= Jz[m]
+        dJx = xp_mod.zeros_like(Jx)
+        dJy = xp_mod.zeros_like(Jy)
+        dJz = xp_mod.zeros_like(Jz)
+        if E_inc is not None:
+            Eix, Eiy, Eiz = E_inc(t_sim)
+            dJx[m] = wp2 * (Ex[m] + Eix) - gam * Jx[m]
+            dJy[m] = wp2 * (Ey[m] + Eiy) - gam * Jy[m]
+            dJz[m] = wp2 * (Ez[m] + Eiz) - gam * Jz[m]
+            dEx[m] -= Jx[m]; dEy[m] -= Jy[m]; dEz[m] -= Jz[m]
 
-        dEx -= sigma*Ex; dEy -= sigma*Ey; dEz -= sigma*Ez
-        dHx_ -= sigma*Hx; dHy_ -= sigma*Hy; dHz_ -= sigma*Hz
-        return dHx_,dHy_,dHz_, dEx,dEy,dEz, dJx,dJy,dJz
+        # Absorbing layer: 3D CFS-UPML (default) or legacy isotropic sponge
+        d_pml = None
+        if pml is not None:
+            rhs_6 = [dHx_, dHy_, dHz_, dEx, dEy, dEz]
+            d_pml = pml.apply((Hx, Hy, Hz, Ex, Ey, Ez), rhs_6, pml_aux)
+            dHx_, dHy_, dHz_, dEx, dEy, dEz = rhs_6
+        elif sigma is not None:
+            dEx -= sigma * Ex; dEy -= sigma * Ey; dEz -= sigma * Ez
+            dHx_ -= sigma * Hx; dHy_ -= sigma * Hy; dHz_ -= sigma * Hz
+
+        out = (dHx_, dHy_, dHz_, dEx, dEy, dEz, dJx, dJy, dJz)
+        return (out, d_pml) if pml is not None else out
+
     return rhs
 
 
 # ---------------------------------------------------------------- main
 def main(mesh_path, total_fs, outdir, snap_every_fs, cfl, clip_pct,
          t_center_fs=T_CENTER_FS, ramp_fs=RAMP_FS, plane_y=PLANE_Y,
-         plane_dh=PLANE_DH, profile=SRC_PROFILE):
+         plane_dh=PLANE_DH, profile=SRC_PROFILE,
+         x0=SRC_X0, y0=None, b=SRC_B, v=SRC_V,
+         R_wire=R_WIRE, L_wire=L_WIRE, order=ORDER, fp32=FP32,
+         bc="silver-muller", absorber="pml", pml_nm=PML_NM,
+         pml_sigma=PML_SIGMA_MAX, pml_alpha=PML_ALPHA,
+         zs_nearfield=NEARFIELD_ZS, no_snaps=False):
     os.makedirs(outdir, exist_ok=True)
+    if y0 is None:
+        y0 = R_wire + b
     if ramp_fs > t_center_fs:
         raise ValueError("the fade-in must finish before closest approach "
                          f"(ramp {ramp_fs} fs > t_center {t_center_fs} fs)")
-    print(f"backend: {'CuPy/GPU' if GPU else 'NumPy/CPU'}; order p={ORDER}; "
-          f"dtype={'fp32' if FP32 else 'fp64'}", flush=True)
+    DT = xp.float32 if fp32 else xp.float64
+    print(f"backend: {'CuPy/GPU' if GPU else 'NumPy/CPU'}; order p={order}; "
+          f"dtype={'fp32' if fp32 else 'fp64'}; bc={bc}; absorber={absorber}",
+          flush=True)
 
-    ref = build_reference_full(ORDER)
+    ref = build_reference_full(order)
     Np, Nfp = ref['Np'], ref['Nfp']
     Dr, Ds, Dt = ref['Dr'], ref['Ds'], ref['Dt']
 
-    VX, EToV, metal = read_tets(mesh_path)
+    VX, EToV, metal = read_tets(mesh_path, L_wire=L_wire, R_wire=R_wire)
+    EToV, n_flipped = orient_tets(VX, EToV)
+    if n_flipped:
+        print(f"oriented {n_flipped} negatively-signed tetrahedra (J > 0 enforced)",
+              flush=True)
     K = EToV.shape[0]
-    print(f"mesh: {K} tets, Np={Np} -> {K*Np} nodes; metal elems {metal.sum()}", flush=True)
+    print(f"mesh: {K} tets, Np={Np} -> {K*Np} nodes; metal elems {metal.sum()}",
+          flush=True)
 
     x, y, z = build_nodes_highorder(VX, EToV, ref)
-    rx,ry,rz,sx,sy,sz,tx,ty,tz,J = geometric_factors(x,y,z,Dr,Ds,Dt)
-    nx,ny,nz,sJ,Fscale,_ = normals_surface(x,y,z,Dr,Ds,Dt,ref['fmask'],Nfp)
-    vmapM,vmapP,EToE,EToF = build_face_connectivity(EToV,x,y,z,ref['fmask'],Nfp)
+    rx, ry, rz, sx, sy, sz, tx, ty, tz, J = geometric_factors(x, y, z, Dr, Ds, Dt)
+    nx, ny, nz, sJ, Fscale, _ = normals_surface(x, y, z, Dr, Ds, Dt, ref['fmask'], Nfp)
+    vmapM, vmapP, EToE, EToF = build_face_connectivity(EToV, x, y, z, ref['fmask'], Nfp)
     mapB = (vmapM == vmapP)
 
-    # CFL from true geometric insphere
-    v = VX[EToV]
-    v0,v1,v2,v3 = v[:,0],v[:,1],v[:,2],v[:,3]
-    vol  = np.abs(np.einsum('ij,ij->i', np.cross(v1-v0,v2-v0), v3-v0))/6.0
-    ta   = lambda a,b,c: 0.5*np.linalg.norm(np.cross(b-a,c-a),axis=1)
-    Atot = ta(v0,v1,v2)+ta(v0,v1,v3)+ta(v1,v2,v3)+ta(v0,v2,v3)
-    r_in = 3.0*vol/Atot
-    # The explicit step is set by the SMALLEST element. A handful of sliver
-    # tets at the curved metal surface can dictate a step 5x smaller than the
-    # bulk needs. clip_pct>0 ignores that worst tail (the upwind flux is most
-    # dissipative exactly there); set clip_pct=0 for the strict bound.
+    # CFL from true geometric insphere (clip_pct=0 = strict minimum by default)
+    vt = VX[EToV]
+    v0, v1, v2, v3 = vt[:, 0], vt[:, 1], vt[:, 2], vt[:, 3]
+    vol  = np.abs(np.einsum('ij,ij->i', np.cross(v1 - v0, v2 - v0), v3 - v0)) / 6.0
+    ta   = lambda a, b_, c: 0.5 * np.linalg.norm(np.cross(b_ - a, c - a), axis=1)
+    Atot = ta(v0, v1, v2) + ta(v0, v1, v3) + ta(v1, v2, v3) + ta(v0, v2, v3)
+    r_in = 3.0 * vol / Atot
     if clip_pct > 0:
         h_cfl = float(np.percentile(r_in, clip_pct))
+        print(f"WARNING: --clip-pct {clip_pct} ignores the smallest {clip_pct}% of "
+              "elements; set --clip-pct 0 for guaranteed explicit RK4 stability",
+              flush=True)
     else:
         h_cfl = float(r_in.min())
-    dt   = cfl * h_cfl/(ORDER+1)**2
-    nsteps = int(total_fs*c_phys/dt)
+    dt = cfl * h_cfl / (order + 1) ** 2
+    nsteps = int(total_fs * c_phys / dt)
     print(f"r_in min {r_in.min():.3f} / p{clip_pct} {h_cfl:.3f} / median "
           f"{np.median(r_in):.3f} nm", flush=True)
     print(f"dt={dt/c_phys:.3e} fs; steps={nsteps}", flush=True)
 
-    # sponge
-    # Absorbing sponge, derived FROM THE MESH rather than hard-coded, so the
-    # solver and the mesh script cannot silently disagree about where the
-    # physical region ends.
-    #
-    # This matters physically: the wire radiates into the vacuum, and those
-    # outgoing wavefronts are visible only while they are inside the physical
-    # region. A front travels c*t, i.e. 300 nm in 1 fs, so a transverse
-    # half-extent of 300 nm absorbs the radiation after about one femtosecond
-    # and no spherical wavefronts appear in the snapshots.
-    hx, hy, hz = np.abs(VX[:,0]).max(), np.abs(VX[:,1]).max(), np.abs(VX[:,2]).max()
-    dxp = np.maximum(0, np.abs(x)-(hx-PML_NM))/PML_NM
-    dyp = np.maximum(0, np.abs(y)-(hy-PML_NM))/PML_NM
-    dzp = np.maximum(0, np.abs(z)-(hz-PML_NM))/PML_NM
-    sigma_np = SIGMA_MAX*(dxp**3+dyp**3+dzp**3)
+    # ---- Absorbing boundary region (derived from mesh half-extents)
+    hx = float(np.abs(VX[:, 0]).max())
+    hy = float(np.abs(VX[:, 1]).max())
+    hz = float(np.abs(VX[:, 2]).max())
     print(f"domain half-extent: x {hx:.0f}, y {hy:.0f}, z {hz:.0f} nm; "
-          f"PML {PML_NM:.0f} nm")
-    print(f"clear vacuum above the wire: {hz-PML_NM-R_WIRE:.0f} nm "
+          f"PML {pml_nm:.0f} nm", flush=True)
+    print(f"clear vacuum above the wire: {hz - pml_nm - R_wire:.0f} nm "
           f"-> outgoing fronts stay visible for "
-          f"{(hz-PML_NM-R_WIRE)/c_phys:.1f} fs")
+          f"{(hz - pml_nm - R_wire) / c_phys:.1f} fs", flush=True)
 
-    # ---- move everything to device
-    DT = _dtype()
     def dev(a):
         a = xp.asarray(a)
         return a.astype(DT) if a.dtype.kind == 'f' else a
-    op = dict(Dr=dev(Dr),Ds=dev(Ds),Dt=dev(Dt),LIFT=dev(ref['LIFT']),
-              rx=dev(rx),ry=dev(ry),rz=dev(rz),sx=dev(sx),sy=dev(sy),sz=dev(sz),
-              tx=dev(tx),ty=dev(ty),tz=dev(tz),
-              nx=dev(nx),ny=dev(ny),nz=dev(nz),Fscale=dev(Fscale),
-              vmapM=dev(vmapM.ravel()),vmapP=dev(vmapP.ravel()),
-              mapB=dev(mapB),K=K,Np=Np,Nfp=Nfp)
+
+    pml_obj = None
+    sigma_dev = None
+    if absorber == "pml":
+        sig_x, sig_y, sig_z, pml_elems = build_pml_profiles(
+            x, y, z, hx, hy, hz, pml_nm, sigma_max=pml_sigma, grade=3)
+        if np.any(metal & pml_elems):
+            raise ValueError("metal elements overlap the PML region; enlarge the physical domain")
+        pml_obj = CFSUPML(sig_x, sig_y, sig_z, pml_elems, alpha=pml_alpha,
+                          xp=xp, dtype=DT)
+        print(f"CFS-UPML: {pml_obj.n_elems} PML tets ({100*pml_obj.n_elems/K:.1f}%), "
+              f"sigma_max={pml_sigma} nm^-1, alpha={pml_alpha} nm^-1", flush=True)
+    elif absorber == "sponge":
+        dxp = np.maximum(0.0, np.abs(x) - (hx - pml_nm)) / pml_nm
+        dyp = np.maximum(0.0, np.abs(y) - (hy - pml_nm)) / pml_nm
+        dzp = np.maximum(0.0, np.abs(z) - (hz - pml_nm)) / pml_nm
+        sigma_dev = dev(SPONGE_SIGMA * (dxp ** 3 + dyp ** 3 + dzp ** 3))
+        print(f"legacy isotropic sponge: sigma_max={SPONGE_SIGMA} nm^-1", flush=True)
+    else:
+        raise ValueError(f"unknown absorber {absorber!r}")
+
+    # ---- move operators to device
+    op = dict(Dr=dev(Dr), Ds=dev(Ds), Dt=dev(Dt), LIFT=dev(ref['LIFT']),
+              rx=dev(rx), ry=dev(ry), rz=dev(rz),
+              sx=dev(sx), sy=dev(sy), sz=dev(sz),
+              tx=dev(tx), ty=dev(ty), tz=dev(tz),
+              nx=dev(nx), ny=dev(ny), nz=dev(nz), Fscale=dev(Fscale),
+              vmapM=dev(vmapM.ravel()), vmapP=dev(vmapP.ravel()),
+              mapB=dev(mapB), K=K, Np=Np, Nfp=Nfp)
 
     m_dev = dev(metal)
     xm = dev(x[metal]); ym = dev(y[metal]); zm = dev(z[metal])
@@ -306,137 +389,194 @@ def main(mesh_path, total_fs, outdir, snap_every_fs, cfl, clip_pct,
     else:
         from scipy.special import erf as _erf
     E_inc = make_incident_field(
-        xm, ym, zm, v=SRC_V, x0=SRC_X0, y0=SRC_Y0, sigma=SIGMA_E, q=Q_AMP,
-        t_center=t_center_fs*c_phys, ramp_len=ramp_fs*c_phys,
+        xm, ym, zm, v=v, x0=x0, y0=y0, sigma=SIGMA_E, q=Q_AMP,
+        t_center=t_center_fs * c_phys, ramp_len=ramp_fs * c_phys,
         profile=profile, xp=xp, erf=_erf)
-    z_start = -SRC_V*t_center_fs*c_phys
-    print(f"source: {profile} charge, sigma {SIGMA_E} nm; starts at "
-          f"z = {z_start:.0f} nm ({t_center_fs} fs before closest approach), "
-          f"faded in over {ramp_fs} fs", flush=True)
+    z_start = -v * t_center_fs * c_phys
+    print(f"source: {profile} charge, v={v}c, x0={x0} nm, y0={y0} nm, "
+          f"sigma={SIGMA_E} nm; starts at z={z_start:.0f} nm "
+          f"({t_center_fs} fs before closest approach), fade-in {ramp_fs} fs",
+          flush=True)
 
-    phys = dict(metal_elems=m_dev, wp2=WP2, gamma=GAMMA,
-                sigma=dev(sigma_np), E_inc=E_inc)
+    phys = dict(metal_elems=m_dev, wp2=WP2, gamma=GAMMA, bc=bc,
+                pml=pml_obj, sigma=sigma_dev, E_inc=E_inc, xp=xp)
     rhs = make_rhs(op, phys)
 
-    F   = [xp.zeros((K,Np), dtype=DT) for _ in range(9)]
-    res = [xp.zeros((K,Np), dtype=DT) for _ in range(9)]
-
-    # Carpenter-Kennedy low-storage RK4(5): a, b and the stage times c.
-    # The incident field is evaluated at each stage's own time.
-    rk4a = [0.0,-0.4178904745,-1.192151694,-1.697784692,-1.514183444]
-    rk4b = [0.1496590219,0.3792103129,0.8229550293,0.6994504559,0.1530572479]
-    rk4c = [0.0,0.1496590219,0.3704009573,0.6222557631,0.9582821306]
+    F   = [xp.zeros((K, Np), dtype=DT) for _ in range(9)]
+    res = [xp.zeros((K, Np), dtype=DT) for _ in range(9)]
+    if pml_obj is not None:
+        P     = pml_obj.allocate_aux()
+        res_P = pml_obj.allocate_aux()
+    else:
+        P = res_P = None
 
     def sampler(pts):
-        s_ = PointSampler(VX, EToV, ref, ORDER, pts, xp=xp, dtype=DT)
+        s_ = PointSampler(VX, EToV, ref, order, pts, xp=xp, dtype=DT)
         if s_.n_missing:
             print(f"  NOTE: {s_.n_missing} of {len(pts)} sample points lie "
                   "outside the mesh and read as 0", flush=True)
         return s_
 
-    # ---- EELS: Ez along the ELECTRON TRAJECTORY LINE (paper Eq. 3/5),
-    # evaluated exactly at each point of the line
-    NZ = 512
-    zlim = min(900.0, hz - 1.0)
+    # ---- EELS: Ez along the ELECTRON TRAJECTORY strictly inside the PHYSICAL
+    # domain (excluding the PML so absorber damping never contaminates Gamma_EELS)
+    NZ = 1024
+    zlim = max(100.0, hz - pml_nm)
     z_line = np.linspace(-zlim, zlim, NZ)
-    traj = np.stack([np.full(NZ,SRC_X0), np.full(NZ,SRC_Y0), z_line], axis=1)
+    traj = np.stack([np.full(NZ, x0), np.full(NZ, y0), z_line], axis=1)
     traj_s = sampler(traj)
-    nrec    = nsteps//REC_EVERY + 1
+    nrec = nsteps // REC_EVERY + 1
     Ez_line = np.zeros((nrec, NZ), dtype=np.float32)
 
-    # ---- WIRE-AXIS probe (paper Fig. 2f): a line PARALLEL to the nanowire,
-    # 5 nm outside its surface, on the electron's side.
+    # ---- WIRE-AXIS probe (Paper Fig. 2f): line parallel to the nanowire
     NXW = 512
-    x_line = np.linspace(-750.0, 750.0, NXW)
-    wire_pts = np.stack([x_line, np.full(NXW, R_WIRE + 5.0),
-                         np.zeros(NXW)], axis=1)
+    x_line = np.linspace(-0.5 * L_wire - 150.0, 0.5 * L_wire + 150.0, NXW)
+    wire_pts = np.stack([x_line, np.full(NXW, R_wire + 5.0), np.zeros(NXW)], axis=1)
     wire_s = sampler(wire_pts)
     Ew_line = np.zeros((nrec, NXW), dtype=np.float32)
-    tarr    = np.zeros(nrec)
-    print(f"line probes every {REC_EVERY} steps -> {nrec} samples "
-          f"({2*Ez_line.nbytes/1e6:.0f} MB)", flush=True)
 
-    # ---- snapshot plane: regular grid on y = plane_y covering the domain
-    gx = np.arange(-hx, hx + 1e-9, plane_dh)
-    gz = np.arange(-hz, hz + 1e-9, plane_dh)
-    GX, GZ = np.meshgrid(gx, gz)                       # (nz, nx)
-    plane_pts = np.stack([GX.ravel(), np.full(GX.size, plane_y), GZ.ravel()], 1)
-    t_loc = time.time()
-    plane_s = sampler(plane_pts)
-    print(f"snapshot plane y = {plane_y} nm: {gx.size} x {gz.size} points at "
-          f"{plane_dh} nm (located in {time.time()-t_loc:.1f} s)", flush=True)
-    np.savez_compressed(os.path.join(outdir, "plane_coords.npz"),
-                        x=gx, z=gz, y=plane_y)
+    # ---- NEAR-FIELD surface probe (Paper Fig. 2i): r_s = (x0, y0, zs)
+    nf_y = y0 if abs(y0) > R_wire else (R_wire + b)
+    nf_pt = np.array([[x0, nf_y, zs_nearfield]], dtype=float)
+    nf_s = sampler(nf_pt)
+    Ez_nf = np.zeros(nrec, dtype=np.float32)
 
-    info = dict(t_center_fs=t_center_fs, ramp_fs=ramp_fs, v=SRC_V,
-                x0=SRC_X0, y0=SRC_Y0, sigma_e=SIGMA_E, profile=profile,
-                order=ORDER, R=R_WIRE, L=L_WIRE, plane_y=plane_y,
-                plane_dh=plane_dh, e_unit_V_per_nm=E_UNIT_V_PER_NM,
-                half_extent_nm=[float(hx), float(hy), float(hz)], pml_nm=PML_NM,
-                dt_fs=dt/c_phys, total_fs=total_fs, mesh=os.path.abspath(mesh_path),
+    tarr = np.zeros(nrec)
+    print(f"line probes: z in [{-zlim:.0f}, {zlim:.0f}] nm ({NZ} pts), "
+          f"every {REC_EVERY} steps -> {nrec} samples", flush=True)
+
+    # ---- snapshot plane (optional)
+    plane_s = None
+    GX = GZ = None
+    if not no_snaps and snap_every_fs > 0:
+        gx = np.arange(-hx, hx + 1e-9, plane_dh)
+        gz = np.arange(-hz, hz + 1e-9, plane_dh)
+        GX, GZ = np.meshgrid(gx, gz)
+        plane_pts = np.stack([GX.ravel(), np.full(GX.size, plane_y), GZ.ravel()], 1)
+        t_loc = time.time()
+        plane_s = sampler(plane_pts)
+        print(f"snapshot plane y = {plane_y} nm: {gx.size} x {gz.size} points at "
+              f"{plane_dh} nm (located in {time.time()-t_loc:.1f} s)", flush=True)
+        np.savez_compressed(os.path.join(outdir, "plane_coords.npz"),
+                            x=gx, z=gz, y=plane_y)
+
+    info = dict(t_center_fs=t_center_fs, ramp_fs=ramp_fs, v=v,
+                x0=x0, y0=y0, b=y0 - R_wire, sigma_e=SIGMA_E, profile=profile,
+                order=order, fp32=bool(fp32), R=R_wire, L=L_wire,
+                plane_y=plane_y, plane_dh=plane_dh, zs_nearfield=zs_nearfield,
+                e_unit_V_per_nm=E_UNIT_V_PER_NM,
+                half_extent_nm=[hx, hy, hz], pml_nm=pml_nm,
+                bc=bc, absorber=absorber, pml_sigma=pml_sigma, pml_alpha=pml_alpha,
+                z_line_lim_nm=zlim, dt_fs=dt / c_phys, total_fs=total_fs,
+                mesh=os.path.abspath(mesh_path),
                 field_units="e/(4 pi eps0 nm^2); multiply by e_unit_V_per_nm for V/nm")
     with open(os.path.join(outdir, "run_info.json"), "w") as fh:
         json.dump(info, fh, indent=1)
 
-    snap_every = max(1, int(snap_every_fs*c_phys/dt))
+    snap_every = max(1, int(snap_every_fs * c_phys / dt)) if plane_s is not None else 0
     nfill = 0
     t0 = time.time()
     for step in range(nsteps):
-        tsim = step*dt
+        tsim = step * dt
         for i in range(5):
-            rh = rhs(F[0],F[1],F[2],F[3],F[4],F[5],F[6],F[7],F[8],
-                     tsim + rk4c[i]*dt)
+            if pml_obj is not None:
+                rh, dP = rhs(F[0], F[1], F[2], F[3], F[4], F[5], F[6], F[7], F[8],
+                             tsim + RK4C[i] * dt, pml_aux=P)
+                for q in range(len(P)):
+                    res_P[q] = RK4A[i] * res_P[q] + dt * dP[q]
+                    P[q]     = P[q] + RK4B[i] * res_P[q]
+            else:
+                rh = rhs(F[0], F[1], F[2], F[3], F[4], F[5], F[6], F[7], F[8],
+                         tsim + RK4C[i] * dt)
             for q in range(9):
-                res[q] = rk4a[i]*res[q] + dt*rh[q]
-                F[q]   = F[q] + rk4b[i]*res[q]
-        tnew = tsim + dt                                # time of F now
+                res[q] = RK4A[i] * res[q] + dt * rh[q]
+                F[q]   = F[q] + RK4B[i] * res[q]
+        tnew = tsim + dt
 
         if step % REC_EVERY == 0:
-            ir = step//REC_EVERY
+            ir = step // REC_EVERY
             nfill = ir + 1
             tarr[ir] = tnew
             Ez_line[ir] = to_cpu(traj_s(F[5])).astype(np.float32)
             Ew_line[ir] = to_cpu(wire_s.magnitude(F[3], F[4], F[5])).astype(np.float32)
+            Ez_nf[ir]   = float(to_cpu(nf_s(F[5]))[0])
 
-        if step % snap_every == 0:
+        if snap_every and step % snap_every == 0:
             Emag = plane_s.magnitude(F[3], F[4], F[5]).reshape(GX.shape)
             np.savez_compressed(
                 os.path.join(outdir, f"plane_{step:07d}.npz"),
-                E=to_cpu(Emag).astype(np.float32), t_fs=tnew/c_phys)
+                E=to_cpu(Emag).astype(np.float32), t_fs=tnew / c_phys)
             mE = float(to_cpu(xp.max(xp.abs(F[5]))))
-            el = time.time()-t0
-            rate = (step+1)/el
-            eta = (nsteps-step)/max(rate,1e-9)/3600
+            el = time.time() - t0
+            rate = (step + 1) / max(el, 1e-9)
+            eta = (nsteps - step) / max(rate, 1e-9) / 3600
             print(f"step {step}/{nsteps} t={tnew/c_phys - t_center_fs:+7.3f} fs "
-                  f"(from closest approach) max|Ez|={mE:.3e} {rate:.1f} step/s "
-                  f"ETA {eta:.1f} h", flush=True)
+                  f"max|Ez|={mE:.3e} {rate:.1f} step/s ETA {eta:.1f} h",
+                  flush=True)
+        elif not snap_every and step % max(1, nsteps // 20) == 0:
+            mE = float(to_cpu(xp.max(xp.abs(F[5]))))
+            el = time.time() - t0
+            rate = (step + 1) / max(el, 1e-9)
+            eta = (nsteps - step) / max(rate, 1e-9) / 3600
+            print(f"step {step}/{nsteps} t={tnew/c_phys - t_center_fs:+7.3f} fs "
+                  f"max|Ez|={mE:.3e} {rate:.1f} step/s ETA {eta:.1f} h",
+                  flush=True)
 
-    np.savez_compressed(os.path.join(outdir,"eels_line.npz"),
+    np.savez_compressed(os.path.join(outdir, "eels_line.npz"),
                         t=tarr[:nfill], z=z_line, Ez=Ez_line[:nfill],
-                        v=SRC_V, x0=SRC_X0,
-                        t_center=t_center_fs*c_phys)
-    np.savez_compressed(os.path.join(outdir,"wire_line.npz"),
+                        v=v, x0=x0, y0=y0,
+                        t_center=t_center_fs * c_phys)
+    np.savez_compressed(os.path.join(outdir, "wire_line.npz"),
                         t=tarr[:nfill], x=x_line, E=Ew_line[:nfill],
-                        t_center=t_center_fs*c_phys)
-    print(f"done in {(time.time()-t0)/3600:.2f} h", flush=True)
+                        x0=x0, t_center=t_center_fs * c_phys)
+    np.savez_compressed(os.path.join(outdir, "nearfield_probe.npz"),
+                        t=tarr[:nfill], Ez=Ez_nf[:nfill],
+                        x0=x0, y0=nf_y, zs=zs_nearfield,
+                        t_center=t_center_fs * c_phys)
+    print(f"done in {(time.time() - t0) / 3600:.2f} h", flush=True)
 
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("mesh", nargs="?", default="paper_mesh.msh")
-    ap.add_argument("--total-fs", type=float, default=90.0,
-                    help="simulated time from the start (the electron passes at --t-center)")
+    ap.add_argument("--total-fs", type=float, default=TOTAL_FS,
+                    help="total simulated time in fs (paper uses 200 fs)")
     ap.add_argument("--outdir", default="out")
     ap.add_argument("--snap-fs", type=float, default=0.25)
+    ap.add_argument("--no-snaps", action="store_true",
+                    help="skip 2D plane snapshots (useful for multi-x0 EELS scans)")
     ap.add_argument("--cfl", type=float, default=C_CFL)
-    ap.add_argument("--clip-pct", type=float, default=1.0,
+    ap.add_argument("--clip-pct", type=float, default=0.0,
                     help="ignore this %% of worst sliver elements in the CFL "
-                         "(0 = strict minimum)")
+                         "(0 = strict minimum, recommended)")
     ap.add_argument("--t-center", type=float, default=T_CENTER_FS,
-                    help="fs from the start to closest approach (electron "
-                         "starts v*t_center before the wire)")
+                    help="fs from start to closest approach (paper Movie_DGTD starts at -14.5 fs)")
     ap.add_argument("--ramp-fs", type=float, default=RAMP_FS,
-                    help="fade-in time of the incident field (0 = abrupt)")
+                    help="fade-in time of the incident field in fs (0 = abrupt)")
+    ap.add_argument("--x0", type=float, default=SRC_X0,
+                    help="electron trajectory x position in nm (360 for Fig. 2a-c, 600 for Fig. 2f)")
+    ap.add_argument("--b", type=float, default=SRC_B,
+                    help="impact parameter from wire surface in nm (sets y0 = R + b)")
+    ap.add_argument("--y0", type=float, default=None,
+                    help="explicit electron trajectory y position in nm (overrides --b; 0 = penetrating)")
+    ap.add_argument("--penetrating", action="store_true",
+                    help="shortcut for --y0 0 (penetrating trajectory, excites bulk plasmon)")
+    ap.add_argument("--v", type=float, default=SRC_V,
+                    help="electron velocity in units of c (0.4 in paper Fig. 2-3)")
+    ap.add_argument("--R", type=float, default=R_WIRE, help="nanowire radius in nm")
+    ap.add_argument("--L", type=float, default=L_WIRE, help="nanowire total length in nm")
+    ap.add_argument("--order", type=int, default=ORDER, help="DG polynomial order (3 or 4)")
+    ap.add_argument("--fp32", action="store_true", default=FP32,
+                    help="use single precision (fast on consumer RTX GPUs)")
+    ap.add_argument("--bc", choices=["silver-muller", "pec"], default="silver-muller",
+                    help="outer boundary condition (paper uses silver-muller)")
+    ap.add_argument("--absorber", choices=["pml", "sponge"], default="pml",
+                    help="absorbing boundary layer (paper uses 3D PML)")
+    ap.add_argument("--pml-nm", type=float, default=PML_NM)
+    ap.add_argument("--pml-sigma", type=float, default=PML_SIGMA_MAX)
+    ap.add_argument("--pml-alpha", type=float, default=PML_ALPHA)
+    ap.add_argument("--zs", type=float, default=NEARFIELD_ZS,
+                    help="z position (nm) of the Fig. 2(i) near-field probe")
     ap.add_argument("--plane-y", type=float, default=PLANE_Y,
                     help="y (nm) of the snapshot plane; 0 contains the wire axis")
     ap.add_argument("--plane-dh", type=float, default=PLANE_DH,
@@ -444,6 +584,12 @@ if __name__ == "__main__":
     ap.add_argument("--source", choices=["gaussian", "plummer"],
                     default=SRC_PROFILE, help="electron charge profile")
     a = ap.parse_args()
+    y0_val = 0.0 if a.penetrating else a.y0
     main(a.mesh, a.total_fs, a.outdir, a.snap_fs, a.cfl, a.clip_pct,
          t_center_fs=a.t_center, ramp_fs=a.ramp_fs, plane_y=a.plane_y,
-         plane_dh=a.plane_dh, profile=a.source)
+         plane_dh=a.plane_dh, profile=a.source,
+         x0=a.x0, y0=y0_val, b=a.b, v=a.v,
+         R_wire=a.R, L_wire=a.L, order=a.order, fp32=a.fp32,
+         bc=a.bc, absorber=a.absorber, pml_nm=a.pml_nm,
+         pml_sigma=a.pml_sigma, pml_alpha=a.pml_alpha,
+         zs_nearfield=a.zs, no_snaps=a.no_snaps)

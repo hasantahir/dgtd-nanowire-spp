@@ -196,11 +196,11 @@ if __name__ == "__main__":
     ap.add_argument("mesh", nargs="?", default="paper_mesh.msh")
     ap.add_argument("--after", type=float, default=3.0,
                     help="fs to simulate after closest approach")
-    ap.add_argument("--t-center", type=float, default=10.0)
+    ap.add_argument("--t-center", type=float, default=15.0)
     ap.add_argument("--ramp-fs", type=float, default=5.0)
     ap.add_argument("--outdir", default="validate_out")
-    ap.add_argument("--clip-pct", type=float, default=1.0)
-    ap.add_argument("--cfl", type=float, default=0.3)
+    ap.add_argument("--clip-pct", type=float, default=0.0)
+    ap.add_argument("--cfl", type=float, default=0.35)
     ap.add_argument("--check-only", action="store_true")
     a = ap.parse_args()
 

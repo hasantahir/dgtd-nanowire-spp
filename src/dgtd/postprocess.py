@@ -12,6 +12,7 @@ For multi-trajectory scans (Fig. 2h-i and Fig. 3g-k), run:
   python -m dgtd.analysis scan_out/
 """
 import argparse
+from concurrent.futures import ProcessPoolExecutor
 import glob
 import json
 import os
@@ -81,15 +82,45 @@ def _wire_outline(ax, R_um, L_um):
     ax.plot(-hc - R_um * np.cos(th), R_um * np.sin(th), **kw)
 
 
+def _render_plane_frame(args):
+    """Top-level picklable worker for parallel PNG frame rendering."""
+    (f, x, z, out_png, t_center_fs, lo, hi, offset, label,
+     ext, pml, R_um, L_um, v, x0_um, xlim, zlim, dpi) = args
+    d = np.load(f)
+    t_fs = float(d['t_fs'])
+    E = np.asarray(d['E'], float)
+    tp = t_fs - t_center_fs
+    L = np.log10(np.maximum(E, 1e-300)) + offset
+    fig, ax = plt.subplots(figsize=(10, 6.6 * (zlim[1] - zlim[0]) / (xlim[1] - xlim[0]) + 1.2))
+    im = ax.imshow(L, origin='lower', extent=[x[0], x[-1], z[0], z[-1]],
+                   cmap='viridis', vmin=lo, vmax=hi, interpolation='bilinear')
+    if ext:
+        px, pz = (ext[0] - pml) / 1000.0, (ext[2] - pml) / 1000.0
+        ax.add_patch(plt.Rectangle((-px, -pz), 2 * px, 2 * pz, fill=False,
+                                   edgecolor='w', ls='--', lw=0.7, alpha=0.6))
+    _wire_outline(ax, R_um, L_um)
+    z_e = v * c * tp / 1000.0
+    if zlim[0] <= z_e <= zlim[1]:
+        ax.plot(x0_um, z_e, 'o', color='red', ms=5, zorder=5)
+    ax.set_xlim(*xlim); ax.set_ylim(*zlim); ax.set_aspect('equal')
+    ax.set_xlabel('x (µm)'); ax.set_ylabel('z (µm)')
+    ax.set_title(f't = {tp:+.2f} fs')
+    cb = fig.colorbar(im, ax=ax, pad=0.02, fraction=0.03)
+    cb.set_label(label)
+    fig.savefig(out_png, dpi=dpi, bbox_inches='tight')
+    plt.close(fig)
+
+
 def make_frames(outdir, t_center_fs=None, scale="absolute", vmin=None,
                 vmax=None, dyn_range=3.0, xlim=(-1.2, 1.2), zlim=(-0.8, 0.8),
-                dpi=130):
+                dpi=130, workers=0):
     """
     One PNG per snapshot in outdir/frames.
 
     scale = "absolute": log10 |E_ind| in V/nm, default range [-6, -3.5]
                         (matches the paper's Movie_DGTD.mp4).
     scale = "relative": log10 (|E_ind| / peak of the run), range [-dyn_range, 0].
+    workers           : CPU processes for rendering (0 = auto up to 16 cores).
     """
     info = run_info(outdir)
     if t_center_fs is None:
@@ -102,14 +133,17 @@ def make_frames(outdir, t_center_fs=None, scale="absolute", vmin=None,
     ext = info.get("half_extent_nm")
     pml = info.get("pml_nm", 300.0)
 
-    n_snap = len(glob.glob(os.path.join(outdir, "plane_*.npz"))) - 1
+    planes = sorted(f for f in glob.glob(os.path.join(outdir, "plane_*.npz"))
+                    if not f.endswith("plane_coords.npz"))
+    n_snap = len(planes)
     if n_snap <= 0:
         n_snap = len(glob.glob(os.path.join(outdir, "slice_*.npz"))) - 1
     if n_snap <= 0:
         print("no snapshots found in", outdir)
         return
     print(f"{n_snap} snapshots; closest approach at {t_center_fs} fs")
-    os.makedirs(os.path.join(outdir, "frames"), exist_ok=True)
+    frames_dir = os.path.join(outdir, "frames")
+    os.makedirs(frames_dir, exist_ok=True)
 
     if scale == "absolute":
         lo = -6.0 if vmin is None else vmin
@@ -125,30 +159,46 @@ def make_frames(outdir, t_center_fs=None, scale="absolute", vmin=None,
         label = r'$\log_{10}\,|E^{\rm ind}| / |E^{\rm ind}|_{\rm peak}$'
     print(f"colour range [{lo}, {hi}] ({scale}), identical on every frame")
 
-    for f, t_fs, x, z, E in _snapshots(outdir):
-        tp = t_fs - t_center_fs
-        L = np.log10(np.maximum(E, 1e-300)) + offset
-        fig, ax = plt.subplots(figsize=(10, 6.6 * (zlim[1] - zlim[0]) / (xlim[1] - xlim[0]) + 1.2))
-        im = ax.imshow(L, origin='lower', extent=[x[0], x[-1], z[0], z[-1]],
-                       cmap='viridis', vmin=lo, vmax=hi, interpolation='bilinear')
-        if ext:
-            px, pz = (ext[0] - pml) / 1000.0, (ext[2] - pml) / 1000.0
-            ax.add_patch(plt.Rectangle((-px, -pz), 2 * px, 2 * pz, fill=False,
-                                       edgecolor='w', ls='--', lw=0.7, alpha=0.6))
-        _wire_outline(ax, R_um, L_um)
-        z_e = v * c * tp / 1000.0
-        if zlim[0] <= z_e <= zlim[1]:
-            ax.plot(x0_um, z_e, 'o', color='red', ms=5, zorder=5)
-        ax.set_xlim(*xlim); ax.set_ylim(*zlim); ax.set_aspect('equal')
-        ax.set_xlabel('x (µm)'); ax.set_ylabel('z (µm)')
-        ax.set_title(f't = {tp:+.2f} fs')
-        cb = fig.colorbar(im, ax=ax, pad=0.02, fraction=0.03)
-        cb.set_label(label)
-        tag = os.path.basename(f).split("_")[-1].replace(".npz", "")
-        fig.savefig(os.path.join(outdir, "frames", f"f_{tag}.png"),
-                    dpi=dpi, bbox_inches='tight')
-        plt.close(fig)
-    print("frames written to", os.path.join(outdir, "frames"))
+    if workers <= 0:
+        workers = min(os.cpu_count() or 1, 16)
+
+    if planes and workers > 1 and len(planes) >= 4:
+        co = np.load(os.path.join(outdir, "plane_coords.npz"))
+        x, z = co['x'] / 1000.0, co['z'] / 1000.0
+        tasks = []
+        for f in planes:
+            tag = os.path.basename(f).split("_")[-1].replace(".npz", "")
+            out_png = os.path.join(frames_dir, f"f_{tag}.png")
+            tasks.append((f, x, z, out_png, t_center_fs, lo, hi, offset, label,
+                          ext, pml, R_um, L_um, v, x0_um, xlim, zlim, dpi))
+        print(f"rendering {len(tasks)} frames across {workers} CPU workers")
+        with ProcessPoolExecutor(max_workers=workers) as ex:
+            list(ex.map(_render_plane_frame, tasks))
+    else:
+        for f, t_fs, x, z, E in _snapshots(outdir):
+            tp = t_fs - t_center_fs
+            L = np.log10(np.maximum(E, 1e-300)) + offset
+            fig, ax = plt.subplots(figsize=(10, 6.6 * (zlim[1] - zlim[0]) / (xlim[1] - xlim[0]) + 1.2))
+            im = ax.imshow(L, origin='lower', extent=[x[0], x[-1], z[0], z[-1]],
+                           cmap='viridis', vmin=lo, vmax=hi, interpolation='bilinear')
+            if ext:
+                px, pz = (ext[0] - pml) / 1000.0, (ext[2] - pml) / 1000.0
+                ax.add_patch(plt.Rectangle((-px, -pz), 2 * px, 2 * pz, fill=False,
+                                           edgecolor='w', ls='--', lw=0.7, alpha=0.6))
+            _wire_outline(ax, R_um, L_um)
+            z_e = v * c * tp / 1000.0
+            if zlim[0] <= z_e <= zlim[1]:
+                ax.plot(x0_um, z_e, 'o', color='red', ms=5, zorder=5)
+            ax.set_xlim(*xlim); ax.set_ylim(*zlim); ax.set_aspect('equal')
+            ax.set_xlabel('x (µm)'); ax.set_ylabel('z (µm)')
+            ax.set_title(f't = {tp:+.2f} fs')
+            cb = fig.colorbar(im, ax=ax, pad=0.02, fraction=0.03)
+            cb.set_label(label)
+            tag = os.path.basename(f).split("_")[-1].replace(".npz", "")
+            fig.savefig(os.path.join(frames_dir, f"f_{tag}.png"),
+                        dpi=dpi, bbox_inches='tight')
+            plt.close(fig)
+    print("frames written to", frames_dir)
 
 
 def eels_spectrum(outdir, emin=0.05, emax=7.5, ne=1000, taper_frac=0.12):
@@ -342,12 +392,14 @@ if __name__ == "__main__":
     ap.add_argument("--emax", type=float, default=7.5)
     ap.add_argument("--ne", type=int, default=1000)
     ap.add_argument("--taper", type=float, default=0.12)
+    ap.add_argument("--workers", type=int, default=0,
+                    help="CPU workers for frame rendering (0 = auto, 1 = sequential)")
     a = ap.parse_args()
     do_all = not (a.frames or a.spectrum)
     if a.frames or do_all:
         make_frames(a.outdir, t_center_fs=a.t_center, scale=a.scale,
                     vmin=a.vmin, vmax=a.vmax, dyn_range=a.dyn_range,
-                    xlim=tuple(a.xlim), zlim=tuple(a.zlim))
+                    xlim=tuple(a.xlim), zlim=tuple(a.zlim), workers=a.workers)
     if a.spectrum or do_all:
         eels_spectrum(a.outdir, emin=a.emin, emax=a.emax, ne=a.ne,
                       taper_frac=a.taper)

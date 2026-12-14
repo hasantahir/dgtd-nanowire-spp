@@ -46,6 +46,7 @@ def to_cpu(a):
 from .dg_nodal3d import build_reference_full
 from .dg_geom import geometric_factors, normals_surface, orient_tets
 from .dg_connect import build_face_connectivity
+from .kernels import FastDGTDWorkspace, reorder_elements
 from .pml import CFSUPML, build_pml_profiles
 from .sampling import PointSampler
 from .source import make_incident_field
@@ -309,9 +310,31 @@ def main(mesh_path, total_fs, outdir, snap_every_fs, cfl, clip_pct,
     if n_flipped:
         print(f"oriented {n_flipped} negatively-signed tetrahedra (J > 0 enforced)",
               flush=True)
+
+    # ---- Absorbing boundary region (derived from mesh half-extents)
+    hx = float(np.abs(VX[:, 0]).max())
+    hy = float(np.abs(VX[:, 1]).max())
+    hz = float(np.abs(VX[:, 2]).max())
+
+    # Identify PML elements from vertex coordinates (convex hull of straight tets)
+    # and reorder elements into contiguous [metal | physical vacuum | PML] blocks
+    # so Drude ADE and CFS-UPML operate on zero-copy slices with no gather/scatter.
+    if absorber == "pml" and pml_nm > 0 and pml_sigma > 0:
+        vc = VX[EToV]                                   # (K, 4, 3)
+        pml_elems_init = np.any(
+            (np.abs(vc[:, :, 0]) > hx - pml_nm)
+            | (np.abs(vc[:, :, 1]) > hy - pml_nm)
+            | (np.abs(vc[:, :, 2]) > hz - pml_nm),
+            axis=1,
+        )
+    else:
+        pml_elems_init = np.zeros(len(EToV), dtype=bool)
+
+    _, EToV, metal, _, K_metal, K_phys = reorder_elements(EToV, metal, pml_elems_init)
     K = EToV.shape[0]
-    print(f"mesh: {K} tets, Np={Np} -> {K*Np} nodes; metal elems {metal.sum()}",
-          flush=True)
+    K_pml = K - K_phys
+    print(f"mesh: {K} tets (metal {K_metal}, phys-vac {K_phys - K_metal}, PML {K_pml}), "
+          f"Np={Np} -> {K*Np} nodes", flush=True)
 
     x, y, z = build_nodes_highorder(VX, EToV, ref)
     rx, ry, rz, sx, sy, sz, tx, ty, tz, J = geometric_factors(x, y, z, Dr, Ds, Dt)
@@ -338,77 +361,62 @@ def main(mesh_path, total_fs, outdir, snap_every_fs, cfl, clip_pct,
     print(f"r_in min {r_in.min():.3f} / p{clip_pct} {h_cfl:.3f} / median "
           f"{np.median(r_in):.3f} nm", flush=True)
     print(f"dt={dt/c_phys:.3e} fs; steps={nsteps}", flush=True)
-
-    # ---- Absorbing boundary region (derived from mesh half-extents)
-    hx = float(np.abs(VX[:, 0]).max())
-    hy = float(np.abs(VX[:, 1]).max())
-    hz = float(np.abs(VX[:, 2]).max())
     print(f"domain half-extent: x {hx:.0f}, y {hy:.0f}, z {hz:.0f} nm; "
           f"PML {pml_nm:.0f} nm", flush=True)
     print(f"clear vacuum above the wire: {hz - pml_nm - R_wire:.0f} nm "
           f"-> outgoing fronts stay visible for "
           f"{(hz - pml_nm - R_wire) / c_phys:.1f} fs", flush=True)
 
-    def dev(a):
-        a = xp.asarray(a)
-        return a.astype(DT) if a.dtype.kind == 'f' else a
-
-    pml_obj = None
-    sigma_dev = None
+    pml_coeffs = None
+    sponge_sigma = None
     if absorber == "pml":
-        sig_x, sig_y, sig_z, pml_elems = build_pml_profiles(
+        sig_x, sig_y, sig_z, pml_elems_node = build_pml_profiles(
             x, y, z, hx, hy, hz, pml_nm, sigma_max=pml_sigma, grade=3)
-        if np.any(metal & pml_elems):
+        if np.any(metal & pml_elems_node):
             raise ValueError("metal elements overlap the PML region; enlarge the physical domain")
-        pml_obj = CFSUPML(sig_x, sig_y, sig_z, pml_elems, alpha=pml_alpha,
+        pml_mask_cont = np.zeros(K, dtype=bool)
+        pml_mask_cont[K_phys:] = True
+        pml_obj = CFSUPML(sig_x, sig_y, sig_z, pml_mask_cont, alpha=pml_alpha,
                           xp=xp, dtype=DT)
-        print(f"CFS-UPML: {pml_obj.n_elems} PML tets ({100*pml_obj.n_elems/K:.1f}%), "
+        pml_coeffs = pml_obj.coeffs
+        print(f"CFS-UPML (contiguous fused): {K_pml} PML tets ({100*K_pml/K:.1f}%), "
               f"sigma_max={pml_sigma} nm^-1, alpha={pml_alpha} nm^-1", flush=True)
     elif absorber == "sponge":
         dxp = np.maximum(0.0, np.abs(x) - (hx - pml_nm)) / pml_nm
         dyp = np.maximum(0.0, np.abs(y) - (hy - pml_nm)) / pml_nm
         dzp = np.maximum(0.0, np.abs(z) - (hz - pml_nm)) / pml_nm
-        sigma_dev = dev(SPONGE_SIGMA * (dxp ** 3 + dyp ** 3 + dzp ** 3))
+        sponge_sigma = SPONGE_SIGMA * (dxp ** 3 + dyp ** 3 + dzp ** 3)
         print(f"legacy isotropic sponge: sigma_max={SPONGE_SIGMA} nm^-1", flush=True)
     else:
         raise ValueError(f"unknown absorber {absorber!r}")
 
-    # ---- move operators to device
-    op = dict(Dr=dev(Dr), Ds=dev(Ds), Dt=dev(Dt), LIFT=dev(ref['LIFT']),
-              rx=dev(rx), ry=dev(ry), rz=dev(rz),
-              sx=dev(sx), sy=dev(sy), sz=dev(sz),
-              tx=dev(tx), ty=dev(ty), tz=dev(tz),
-              nx=dev(nx), ny=dev(ny), nz=dev(nz), Fscale=dev(Fscale),
-              vmapM=dev(vmapM.ravel()), vmapP=dev(vmapP.ravel()),
-              mapB=dev(mapB), K=K, Np=Np, Nfp=Nfp)
-
-    m_dev = dev(metal)
-    xm = dev(x[metal]); ym = dev(y[metal]); zm = dev(z[metal])
     if GPU:
         from cupyx.scipy.special import erf as _erf
     else:
         from scipy.special import erf as _erf
-    E_inc = make_incident_field(
-        xm, ym, zm, v=v, x0=x0, y0=y0, sigma=SIGMA_E, q=Q_AMP,
+
+    op_np = dict(Dr=Dr, Ds=Ds, Dt=Dt, LIFT=ref['LIFT'],
+                 rx=rx, ry=ry, rz=rz, sx=sx, sy=sy, sz=sz, tx=tx, ty=ty, tz=tz,
+                 nx=nx, ny=ny, nz=nz, Fscale=Fscale,
+                 vmapM=vmapM, vmapP=vmapP, mapB=mapB, K=K, Np=Np, Nfp=Nfp)
+    src_params = dict(
+        xm=x[:K_metal], ym=y[:K_metal], zm=z[:K_metal],
+        v=v, x0=x0, y0=y0, sigma=SIGMA_E, q=Q_AMP,
         t_center=t_center_fs * c_phys, ramp_len=ramp_fs * c_phys,
-        profile=profile, xp=xp, erf=_erf)
+        profile=profile, erf=_erf,
+    )
+    ws = FastDGTDWorkspace(
+        op_np, K_metal=K_metal, K_phys=K_phys, wp2=WP2, gamma=GAMMA,
+        bc=bc, absorber=absorber, pml_coeffs=pml_coeffs, pml_alpha=pml_alpha,
+        sponge_sigma=sponge_sigma, src_params=src_params, xp=xp, dtype=DT,
+    )
     z_start = -v * t_center_fs * c_phys
     print(f"source: {profile} charge, v={v}c, x0={x0} nm, y0={y0} nm, "
           f"sigma={SIGMA_E} nm; starts at z={z_start:.0f} nm "
           f"({t_center_fs} fs before closest approach), fade-in {ramp_fs} fs",
           flush=True)
-
-    phys = dict(metal_elems=m_dev, wp2=WP2, gamma=GAMMA, bc=bc,
-                pml=pml_obj, sigma=sigma_dev, E_inc=E_inc, xp=xp)
-    rhs = make_rhs(op, phys)
-
-    F   = [xp.zeros((K, Np), dtype=DT) for _ in range(9)]
-    res = [xp.zeros((K, Np), dtype=DT) for _ in range(9)]
-    if pml_obj is not None:
-        P     = pml_obj.allocate_aux()
-        res_P = pml_obj.allocate_aux()
-    else:
-        P = res_P = None
+    print(f"engine: {'fused CuPy kernels + batched cuBLAS GEMMs' if GPU else 'batched NumPy BLAS GEMMs'}",
+          flush=True)
 
     def sampler(pts):
         s_ = PointSampler(VX, EToV, ref, order, pts, xp=xp, dtype=DT)
@@ -478,34 +486,24 @@ def main(mesh_path, total_fs, outdir, snap_every_fs, cfl, clip_pct,
     for step in range(nsteps):
         tsim = step * dt
         for i in range(5):
-            if pml_obj is not None:
-                rh, dP = rhs(F[0], F[1], F[2], F[3], F[4], F[5], F[6], F[7], F[8],
-                             tsim + RK4C[i] * dt, pml_aux=P)
-                for q in range(len(P)):
-                    res_P[q] = RK4A[i] * res_P[q] + dt * dP[q]
-                    P[q]     = P[q] + RK4B[i] * res_P[q]
-            else:
-                rh = rhs(F[0], F[1], F[2], F[3], F[4], F[5], F[6], F[7], F[8],
-                         tsim + RK4C[i] * dt)
-            for q in range(9):
-                res[q] = RK4A[i] * res[q] + dt * rh[q]
-                F[q]   = F[q] + RK4B[i] * res[q]
+            ws.compute_rhs(tsim + RK4C[i] * dt)
+            ws.rk4_stage_update(RK4A[i], RK4B[i], dt)
         tnew = tsim + dt
 
         if step % REC_EVERY == 0:
             ir = step // REC_EVERY
             nfill = ir + 1
             tarr[ir] = tnew
-            Ez_line[ir] = to_cpu(traj_s(F[5])).astype(np.float32)
-            Ew_line[ir] = to_cpu(wire_s.magnitude(F[3], F[4], F[5])).astype(np.float32)
-            Ez_nf[ir]   = float(to_cpu(nf_s(F[5]))[0])
+            Ez_line[ir] = to_cpu(traj_s(ws.U[5])).astype(np.float32)
+            Ew_line[ir] = to_cpu(wire_s.magnitude(ws.U[3], ws.U[4], ws.U[5])).astype(np.float32)
+            Ez_nf[ir]   = float(to_cpu(nf_s(ws.U[5]))[0])
 
         if snap_every and step % snap_every == 0:
-            Emag = plane_s.magnitude(F[3], F[4], F[5]).reshape(GX.shape)
+            Emag = plane_s.magnitude(ws.U[3], ws.U[4], ws.U[5]).reshape(GX.shape)
             np.savez_compressed(
                 os.path.join(outdir, f"plane_{step:07d}.npz"),
                 E=to_cpu(Emag).astype(np.float32), t_fs=tnew / c_phys)
-            mE = float(to_cpu(xp.max(xp.abs(F[5]))))
+            mE = float(to_cpu(xp.max(xp.abs(ws.U[5]))))
             el = time.time() - t0
             rate = (step + 1) / max(el, 1e-9)
             eta = (nsteps - step) / max(rate, 1e-9) / 3600
@@ -513,7 +511,7 @@ def main(mesh_path, total_fs, outdir, snap_every_fs, cfl, clip_pct,
                   f"max|Ez|={mE:.3e} {rate:.1f} step/s ETA {eta:.1f} h",
                   flush=True)
         elif not snap_every and step % max(1, nsteps // 20) == 0:
-            mE = float(to_cpu(xp.max(xp.abs(F[5]))))
+            mE = float(to_cpu(xp.max(xp.abs(ws.U[5]))))
             el = time.time() - t0
             rate = (step + 1) / max(el, 1e-9)
             eta = (nsteps - step) / max(rate, 1e-9) / 3600

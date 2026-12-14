@@ -18,6 +18,7 @@ RAMP_FS=${RAMP_FS:-5.0}
 SNAP_FS=${SNAP_FS:-0.25}
 CFL=${CFL:-0.35}
 CLIP_PCT=${CLIP_PCT:-0.0}
+FP32=${FP32:-0}                  # set FP32=1 for ~10-20x speedup on RTX GPUs
 MESH=${MESH:-paper_mesh.msh}
 
 STAMP=$(date +%Y%m%d_%H%M%S)
@@ -43,6 +44,11 @@ PY
   echo "outdir    : $OUT"
   echo "----------------------------------------"
 
+  EXTRA_ARGS=()
+  if [ "$FP32" = "1" ]; then
+      EXTRA_ARGS+=(--fp32)
+  fi
+
   python -m dgtd.solver "$MESH" \
       --total-fs "$TOTAL_FS" \
       --outdir   "$OUT" \
@@ -50,7 +56,8 @@ PY
       --cfl      "$CFL" \
       --clip-pct "$CLIP_PCT" \
       --t-center "$T_CENTER" \
-      --ramp-fs  "$RAMP_FS"
+      --ramp-fs  "$RAMP_FS" \
+      "${EXTRA_ARGS[@]}"
 
   echo "--- post-processing ---"
   python -m dgtd.postprocess "$OUT"

@@ -49,7 +49,10 @@ def locate_points(VX, EToV, pts, k=48, tol=1e-9, chunk=50000):
         for s in range(0, len(idx), chunk):
             sub = idx[s:s + chunk]
             p = pts[sub]
-            _, cand = tree.query(p, k=kk)
+            try:
+                _, cand = tree.query(p, k=kk, workers=-1)
+            except TypeError:
+                _, cand = tree.query(p, k=kk)
             cand = np.atleast_2d(cand)
             for j in range(cand.shape[1]):
                 todo = elem[sub] < 0

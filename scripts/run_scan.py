@@ -19,10 +19,19 @@ Usage:
     python -m dgtd.analysis scan_out
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import os
 import subprocess
 import sys
 import numpy as np
+
+
+def _run_one(item):
+    idx, total, x0, sub, cmd = item
+    print(f"\n=== [{idx + 1}/{total}] x0 = {x0:.1f} nm -> {sub} ===", flush=True)
+    p = subprocess.run(cmd)
+    if p.returncode != 0:
+        raise RuntimeError(f"trajectory x0 = {x0:.1f} nm failed (exit {p.returncode})")
 
 
 def main():
@@ -43,6 +52,8 @@ def main():
     ap.add_argument("--cfl", type=float, default=0.35)
     ap.add_argument("--clip-pct", type=float, default=0.0)
     ap.add_argument("--fp32", action="store_true")
+    ap.add_argument("--parallel", type=int, default=1,
+                    help="concurrent trajectories (e.g. 2-3 with --fp32 on a 24 GB RTX A5000)")
     ap.add_argument("--task-id", type=int, default=0,
                     help="0-indexed worker id for array jobs")
     ap.add_argument("--num-tasks", type=int, default=1,
@@ -56,8 +67,9 @@ def main():
     my_indices = [i for i in range(len(x0_grid)) if i % a.num_tasks == a.task_id]
 
     print(f"Scan: {len(my_indices)}/{len(x0_grid)} trajectories assigned "
-          f"(task {a.task_id}/{a.num_tasks})", flush=True)
+          f"(task {a.task_id}/{a.num_tasks}, parallel={a.parallel})", flush=True)
 
+    jobs = []
     for idx in my_indices:
         x0 = float(x0_grid[idx])
         sub = os.path.join(a.outdir, f"x0_{x0:06.1f}nm")
@@ -81,11 +93,14 @@ def main():
         ]
         if a.fp32:
             cmd.append("--fp32")
-        print(f"\n=== [{idx + 1}/{len(x0_grid)}] x0 = {x0:.1f} nm -> {sub} ===", flush=True)
-        p = subprocess.run(cmd)
-        if p.returncode != 0:
-            print(f"ERROR: trajectory x0 = {x0:.1f} nm failed (exit {p.returncode})")
-            sys.exit(p.returncode)
+        jobs.append((idx, len(x0_grid), x0, sub, cmd))
+
+    if a.parallel > 1 and len(jobs) > 1:
+        with ThreadPoolExecutor(max_workers=a.parallel) as ex:
+            list(ex.map(_run_one, jobs))
+    else:
+        for job in jobs:
+            _run_one(job)
 
     if a.num_tasks == 1 and not a.skip_analysis:
         print("\n=== Running multi-trajectory analysis (Fig. 2h-i, Fig. 3g-k) ===", flush=True)

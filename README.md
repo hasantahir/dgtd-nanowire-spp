@@ -158,18 +158,21 @@ energy. Further tests check that point evaluation reproduces polynomials
 exactly anywhere inside an element, and the electron's Gaussian-charge field
 and fade-in.
 
-## Performance
+## Performance (HPC / RTX Workstation)
 
 | lever | effect |
 |---|---|
-| `--clip-pct 1.0` | timestep from the 1st-percentile insphere, not the worst sliver |
+| fused CuPy kernels + batched cuBLAS GEMMs (`kernels.py`) | cuts ~290 launches/stage to ~10 with zero per-stage allocations and contiguous `[metal \| phys-vac \| PML]` slices |
+| `--fp32` / `FP32=1 bash scripts/run.sh` | ~10–20× speedup on RTX Ampere/Ada GPUs (FP64 runs at 1/64 rate on RTX A5000); halves VRAM (~3 GB) |
+| `run_scan.py --fp32 --parallel 2` | overlaps multiple trajectories on a 24 GB GPU |
+| multi-core CPU | Gmsh `--threads 0` (all cores), parallel `cKDTree.query(..., workers=-1)`, parallel `postprocess.py --workers 0` frame rendering |
 | `REC_EVERY = 20` | avoids a GPU→CPU sync every step |
-| `FP32 = True` | large speedup on RTX cards (fp64 runs at 1/32 rate) |
-| mesh optimisation | `Mesh.OptimizeThreshold` + repeated Netgen passes |
+| mesh optimisation | `Laplace2D` before 3D generation + `Mesh.OptimizeThreshold` + repeated Netgen passes |
 
-The explicit timestep is set by the **smallest** element, so mesh quality
-translates directly into wall-clock time. `make_mesh.py` reports the achieved
-insphere statistics; aim for a minimum above ~1.5 nm.
+The explicit timestep is set by the **smallest** element (`--clip-pct 0` by
+default for strict stability), so mesh quality translates directly into
+wall-clock time. `make_mesh.py` reports the achieved insphere statistics; aim
+for a minimum above ~1.5 nm.
 
 ## Layout
 
@@ -179,10 +182,11 @@ src/dgtd/
   dg_geom.py      geometric factors, unit-normal surface Jacobians, tet orientation
   dg_connect.py   vectorised face-node connectivity (vmapM / vmapP)
   pml.py          3D CFS-UPML absorbing layer (faces, edges, corners)
-  sampling.py     point location and exact evaluation of the DG solution
-  source.py       electron incident field (Gaussian charge) and fade-in
+  kernels.py      batched-GEMM + fused CuPy ElementwiseKernel engine, contiguous reordering
+  sampling.py     multi-threaded point location and exact evaluation of the DG solution
+  source.py       electron incident field (Gaussian charge, FP32/FP64-safe) and fade-in
   solver.py       time integration, Drude ADE, CFS-UPML, Silver–Müller BC, probes
-  postprocess.py  single-run frames, physical EELS (eV⁻¹), space-time maps
+  postprocess.py  parallel single-run frames, physical EELS (eV⁻¹), space-time maps
   analysis.py     analytical cylinder dispersion, return/round-trip times, Fig. 2h-i & 3g-k
 scripts/          mesh generation, validation, multi-x0 scan, setup check, run wrappers
 tests/            regression tests

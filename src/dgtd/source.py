@@ -63,23 +63,36 @@ def make_incident_field(xm, ym, zm, *, v, x0, y0, sigma, q, t_center,
     dy = ym - y0
     rho2 = dx * dx + dy * dy
 
+    dt = dx.dtype
+    g_val = dt.type(g) if hasattr(dt, 'type') else float(g)
+    sig_val = dt.type(sigma) if hasattr(dt, 'type') else float(sigma)
+    inv_sig = dt.type(1.0 / sigma) if hasattr(dt, 'type') else float(1.0 / sigma)
+    two_over_spi = dt.type(2.0 / SQRT_PI) if hasattr(dt, 'type') else float(2.0 / SQRT_PI)
+    c_small = dt.type(4.0 / (3.0 * SQRT_PI * sigma ** 3)) if hasattr(dt, 'type') else float(4.0 / (3.0 * SQRT_PI * sigma ** 3))
+    eps_r3 = dt.type(1e-30) if dt == np.float32 else dt.type(1e-300)
+    u_thr = dt.type(1e-3)
+    sig2 = dt.type(sigma * sigma)
+
     def E_inc(t_sim):
-        z_e = v * (t_sim - t_center)
+        z_e = dt.type(v * (t_sim - t_center))
         dz = zm - z_e
+        gdz = g_val * dz
         if profile == "gaussian":
-            r2 = rho2 + (g * dz) ** 2
+            r2 = rho2 + gdz * gdz
             r = xp.sqrt(r2)
-            u = r / sigma
-            f = erf(u) - (2.0 / SQRT_PI) * u * xp.exp(-u * u)
+            u = r * inv_sig
+            erf_u = erf(u)
+            if erf_u.dtype != dt:
+                erf_u = erf_u.astype(dt)
+            f = erf_u - two_over_spi * u * xp.exp(-u * u)
             # f/r^3 -> 4/(3 sqrt(pi) sigma^3) as r -> 0
-            small = u < 1e-3
-            coef = xp.where(small, 4.0 / (3.0 * SQRT_PI * sigma ** 3),
-                            f / xp.maximum(r2 * r, 1e-300))
+            small = u < u_thr
+            coef = xp.where(small, c_small, f / xp.maximum(r2 * r, eps_r3))
         elif profile == "plummer":
-            coef = 1.0 / (rho2 + (g * dz) ** 2 + sigma ** 2) ** 1.5
+            coef = (rho2 + gdz * gdz + sig2) ** dt.type(-1.5)
         else:
             raise ValueError(f"unknown source profile {profile!r}")
-        a = q * g * coef * ramp_factor(t_sim, ramp_len)
+        a = dt.type(q * g * ramp_factor(t_sim, ramp_len)) * coef
         return a * dx, a * dy, a * dz
 
     return E_inc

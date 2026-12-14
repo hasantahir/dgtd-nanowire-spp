@@ -33,10 +33,13 @@ _ap.add_argument("--vacuum-size", type=float, default=50.0,
                  help="target element size (nm) in the physical vacuum; 0 disables")
 _ap.add_argument("--pml-size", type=float, default=80.0,
                  help="target element size (nm) in the PML (avoid overly coarse grading)")
+_ap.add_argument("--threads", type=int, default=0,
+                 help="Gmsh OpenMP threads (0 = all available CPU cores)")
 _ap.add_argument("--out", default="paper_mesh.msh")
 ARGS, _gmsh_argv = _ap.parse_known_args()
 
 gmsh.initialize([sys.argv[0]] + _gmsh_argv)
+gmsh.option.setNumber("General.NumThreads", ARGS.threads)
 gmsh.model.add(f"Ag_Nanowire_R{int(ARGS.R)}")
 
 # OCC robustness: the cylinder+sphere fuse can hit orientation warnings

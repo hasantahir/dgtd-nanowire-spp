@@ -12,7 +12,7 @@ Reference tet vertices: (-1,-1,-1),(1,-1,-1),(-1,1,-1),(-1,-1,1).
 This file is unit-tested in test_dg_nodal3d.py.
 """
 import numpy as np
-from scipy.special import gamma
+from scipy.special import gamma, roots_jacobi
 
 # ---------------------------------------------------------------------------
 # Jacobi polynomials & their derivatives (orthonormal on [-1,1] w.r.t (1-x)^a (1+x)^b)
@@ -87,10 +87,24 @@ def grad_simplex3d_p(a, b, c, idx, jdx, kdx):
     return f*dmodedr, f*dmodeds, f*dmodedt
 
 # ---------------------------------------------------------------------------
-# node sets
+# node sets (equispaced & Warburton 2006 Warp-and-Blend) and Duffy quadrature
 # ---------------------------------------------------------------------------
+_ALPHA_OPT_3D = {1: 0.0, 2: 0.0, 3: 0.0, 4: 0.1002, 5: 1.1332, 6: 1.5608,
+                 7: 1.3413, 8: 1.2577, 9: 1.1603, 10: 1.1015}
+
+
+def lgl_nodes(N):
+    """1D Legendre-Gauss-Lobatto nodes on [-1, 1] of order N."""
+    if N <= 0:
+        return np.array([0.0])
+    if N == 1:
+        return np.array([-1.0, 1.0])
+    interior, _ = roots_jacobi(N - 1, 1, 1)
+    return np.concatenate([[-1.0], interior, [1.0]])
+
+
 def equinodes3d(N):
-    """Equispaced nodes on reference tet, returns r,s,t and the (i,j,k) order."""
+    """Equispaced nodes on reference tet, returns r, s, t."""
     Np = (N+1)*(N+2)*(N+3)//6
     r = np.zeros(Np); s = np.zeros(Np); t = np.zeros(Np)
     idx = 0
@@ -102,6 +116,105 @@ def equinodes3d(N):
                 t[idx] = -1 + 2*n/N if N>0 else -1
                 idx += 1
     return r, s, t
+
+
+def _eval_warp_1d(N, r_eq, r_lgl, r):
+    Veq = np.column_stack([jacobi_p(r_eq, 0, 0, j) for j in range(N + 1)])
+    Vr  = np.column_stack([jacobi_p(r, 0, 0, j) for j in range(N + 1)])
+    w = Vr @ np.linalg.solve(Veq, r_lgl - r_eq)
+    denom = 1.0 - r * r
+    safe = np.abs(denom) > 1e-10
+    return np.where(safe, w / np.where(safe, denom, 1.0), 0.0)
+
+
+def _eval_shift_face(N, alpha, L1, L2, L3):
+    r_eq = np.linspace(-1.0, 1.0, N + 1)
+    r_lgl = lgl_nodes(N)
+    w1 = 4.0 * L1 * L2 * _eval_warp_1d(N, r_eq, r_lgl, L2 - L1) * (1.0 + (alpha * L3) ** 2)
+    w2 = 4.0 * L2 * L3 * _eval_warp_1d(N, r_eq, r_lgl, L3 - L2) * (1.0 + (alpha * L1) ** 2)
+    w3 = 4.0 * L3 * L1 * _eval_warp_1d(N, r_eq, r_lgl, L1 - L3) * (1.0 + (alpha * L2) ** 2)
+    dx = w1 - 0.5 * w2 - 0.5 * w3
+    dy = (np.sqrt(3.0) / 2.0) * (w2 - w3)
+    return dx, dy
+
+
+def warp_blend_nodes3d(N):
+    """
+    Warburton (2006) / Hesthaven & Warburton (2008, Ch. 10.1) Warp-and-Blend
+    interpolation nodes on the reference tetrahedron.
+
+    Fully symmetric across all 4 faces (edge nodes are exact 1D LGL nodes),
+    giving substantially lower Lebesgue constants than equispaced nodes for
+    N >= 3 (especially N = 4, 5, 6) with zero runtime overhead.
+    """
+    r, s, t = equinodes3d(N)
+    if N <= 2:
+        return r, s, t
+    alpha = _ALPHA_OPT_3D.get(N, 1.0)
+    L = [
+        -0.5 * (1.0 + r + s + t),
+         0.5 * (1.0 + r),
+         0.5 * (1.0 + s),
+         0.5 * (1.0 + t),
+    ]
+    V = np.array([
+        [-1.0, -1.0 / np.sqrt(3.0), -1.0 / np.sqrt(6.0)],
+        [ 1.0, -1.0 / np.sqrt(3.0), -1.0 / np.sqrt(6.0)],
+        [ 0.0,  2.0 / np.sqrt(3.0), -1.0 / np.sqrt(6.0)],
+        [ 0.0,  0.0,                 3.0 / np.sqrt(6.0)],
+    ])
+    XYZ = sum(Lk[:, None] * Vk[None, :] for Lk, Vk in zip(L, V))
+    shift = np.zeros_like(XYZ)
+
+    for ia, ib, ic, id_ in [(0, 1, 2, 3), (0, 1, 3, 2), (1, 2, 3, 0), (0, 2, 3, 1)]:
+        La, Lb, Lc, Ld = L[ia], L[ib], L[ic], L[id_]
+        t1 = 0.5 * (V[ib] - V[ia])
+        t2 = (V[ic] - 0.5 * (V[ia] + V[ib])) / np.sqrt(3.0)
+        dx, dy = _eval_shift_face(N, alpha, La, Lb, Lc)
+        num = La * Lb * Lc
+        den = (La + 0.5 * Ld) * (Lb + 0.5 * Ld) * (Lc + 0.5 * Ld)
+        on_edge = (Ld < 1e-10) & ((La < 1e-10) | (Lb < 1e-10) | (Lc < 1e-10))
+        safe = den > 1e-12
+        blend = np.where(safe, num / np.where(safe, den, 1.0), 0.0)
+        blend = np.where(on_edge, 0.5, blend)
+        fac = blend * (1.0 + (alpha * Ld) ** 2)
+        shift += (fac * dx)[:, None] * t1[None, :] + (fac * dy)[:, None] * t2[None, :]
+
+    A = np.column_stack([0.5 * (V[1] - V[0]), 0.5 * (V[2] - V[0]), 0.5 * (V[3] - V[0])])
+    rst = np.linalg.solve(A, (XYZ + shift - V[0]).T).T - 1.0
+    return rst[:, 0].copy(), rst[:, 1].copy(), rst[:, 2].copy()
+
+
+def tet_quadrature(Q):
+    """
+    Exact Duffy Gauss-Jacobi quadrature on the reference tetrahedron.
+    Q points per axis (Q^3 total), exact for all polynomials of degree <= 2Q - 1.
+    Returns (r, s, t, w) with sum(w) == 4/3.
+    """
+    a, wa = roots_jacobi(Q, 0, 0)
+    b, wb = roots_jacobi(Q, 1, 0)
+    c, wc = roots_jacobi(Q, 2, 0)
+    A, B, C = np.meshgrid(a, b, c, indexing='ij')
+    w = (wa[:, None, None] * wb[None, :, None] * wc[None, None, :]).ravel() / 8.0
+    t = C.ravel()
+    s = 0.5 * (1.0 + B.ravel()) * (1.0 - t) - 1.0
+    r = 0.5 * (1.0 + A.ravel()) * (-s - t) - 1.0
+    return r, s, t, w
+
+
+def tri_quadrature(Q):
+    """
+    Exact Duffy Gauss-Jacobi quadrature on the reference 2D triangle
+    (-1,-1), (1,-1), (-1,1). Q^2 points, exact for degree <= 2Q - 1.
+    Returns (u, v, w) with sum(w) == 2.
+    """
+    a, wa = roots_jacobi(Q, 0, 0)
+    b, wb = roots_jacobi(Q, 1, 0)
+    A, B = np.meshgrid(a, b, indexing='ij')
+    w = (wa[:, None] * wb[None, :]).ravel() / 2.0
+    v = B.ravel()
+    u = 0.5 * (1.0 + A.ravel()) * (1.0 - v) - 1.0
+    return u, v, w
 
 def vandermonde3d(N, r, s, t):
     Np = (N+1)*(N+2)*(N+3)//6
@@ -128,15 +241,20 @@ def grad_vandermonde3d(N, r, s, t):
                 col += 1
     return Vr, Vs, Vt
 
-def build_reference(N):
-    """Assemble reference-element operators for order N (equispaced nodes)."""
-    r, s, t = equinodes3d(N)
+def build_reference(N, nodes="warp-blend"):
+    """Assemble reference-element operators for order N."""
+    if nodes == "warp-blend":
+        r, s, t = warp_blend_nodes3d(N)
+    elif nodes == "equispaced":
+        r, s, t = equinodes3d(N)
+    else:
+        raise ValueError(f"unknown node set {nodes!r}")
     V = vandermonde3d(N, r, s, t)
     Vinv = np.linalg.inv(V)
     M = Vinv.T @ Vinv                      # mass = (V V^T)^-1
     Vr, Vs, Vt = grad_vandermonde3d(N, r, s, t)
     Dr = Vr @ Vinv; Ds = Vs @ Vinv; Dt = Vt @ Vinv
-    return dict(N=N, Np=len(r), r=r, s=s, t=t, V=V, Vinv=Vinv, M=M,
+    return dict(N=N, Np=len(r), nodes=nodes, r=r, s=s, t=t, V=V, Vinv=Vinv, M=M,
                 Dr=Dr, Ds=Ds, Dt=Dt)
 
 # ---------------------------------------------------------------------------
@@ -193,16 +311,18 @@ def face_2d_mass(N, r, s, t, fmask):
         out.append((mass2d, area))
     return out
 
-def build_reference_full(N):
+def build_reference_full(N, nodes="warp-blend"):
     """
     Assemble full reference-tetrahedron operators including LIFT.
 
-    Emat integrates over each reference face using its true reference area
-    (area = 2 on faces 0, 1, 3; area = 2*sqrt(3) on slanted face 2).
-    Consequently, physical surface scaling sJ = dS_phys / dS_ref MUST be
-    computed with UNIT reference face normals (see dg_geom.normals_surface).
+    Uses Warburton (2006) Warp-and-Blend nodes by default (pass
+    nodes="equispaced" for legacy equispaced nodes). Emat integrates over each
+    reference face using its true reference area (area = 2 on faces 0, 1, 3;
+    area = 2*sqrt(3) on slanted face 2). Consequently, physical surface scaling
+    sJ = dS_phys / dS_ref MUST be computed with UNIT reference face normals
+    (see dg_geom.normals_surface).
     """
-    ref = build_reference(N)
+    ref = build_reference(N, nodes=nodes)
     fmask = face_masks(N, ref['r'], ref['s'], ref['t'])
     Nfp = (N+1)*(N+2)//2
     ref['fmask']=fmask; ref['Nfp']=Nfp

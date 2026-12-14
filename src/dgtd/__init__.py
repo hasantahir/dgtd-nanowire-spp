@@ -5,14 +5,19 @@ plasmon polaritons on metallic nanowires.
 """
 __version__ = "0.3.0"
 
-from .dg_nodal3d import build_reference_full
+from .dg_nodal3d import build_reference_full, warp_blend_nodes3d
 from .dg_geom import geometric_factors, normals_surface, orient_tets
 from .dg_connect import build_face_connectivity
+from .curved import build_curved_operators, detect_curved_tets, orient_tet10
 
 __all__ = [
     "build_reference_full",
+    "warp_blend_nodes3d",
     "geometric_factors",
     "normals_surface",
     "orient_tets",
     "build_face_connectivity",
+    "build_curved_operators",
+    "detect_curved_tets",
+    "orient_tet10",
 ]

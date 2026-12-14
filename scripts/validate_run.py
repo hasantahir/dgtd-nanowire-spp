@@ -201,6 +201,7 @@ if __name__ == "__main__":
     ap.add_argument("--outdir", default="validate_out")
     ap.add_argument("--clip-pct", type=float, default=0.0)
     ap.add_argument("--cfl", type=float, default=4.0)
+    ap.add_argument("--order", type=int, default=3)
     ap.add_argument("--fp32", action="store_true",
                     help="run solver in single precision (~10-20x faster on RTX GPUs)")
     ap.add_argument("--check-only", action="store_true")
@@ -208,6 +209,7 @@ if __name__ == "__main__":
 
     if not a.check_only:
         extra = ["--clip-pct", str(a.clip_pct), "--cfl", str(a.cfl),
+                 "--order", str(a.order),
                  "--t-center", str(a.t_center), "--ramp-fs", str(a.ramp_fs)]
         if a.fp32:
             extra.append("--fp32")

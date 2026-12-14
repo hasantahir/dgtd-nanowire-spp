@@ -36,6 +36,8 @@ _ap.add_argument("--pml-size", type=float, default=80.0,
                  help="target element size (nm) in the PML (avoid overly coarse grading)")
 _ap.add_argument("--threads", type=int, default=0,
                  help="Gmsh OpenMP threads (0 = all available CPU cores)")
+_ap.add_argument("--mesh-order", type=int, choices=[1, 2], default=2,
+                 help="geometric element order: 2 = curved Tet10 on nanowire surface (default), 1 = straight Tet4")
 _ap.add_argument("--out", default="paper_mesh.msh")
 ARGS, _gmsh_argv = _ap.parse_known_args()
 
@@ -186,6 +188,13 @@ for _ in range(2):
     gmsh.model.mesh.optimize("Relocate3D")
 gmsh.model.mesh.optimize("Gmsh")
 
+if ARGS.mesh_order == 2:
+    # Upgrade to order-2 isoparametric Tet10: mid-edge nodes on the silver
+    # nanowire surface snap onto the exact CAD cylinder and hemispherical caps.
+    gmsh.model.mesh.setOrder(2)
+    gmsh.option.setNumber("Mesh.HighOrderOptimize", 2)
+    gmsh.model.mesh.optimize("HighOrder")
+
 gmsh.option.setNumber("Mesh.ScalingFactor", 0.001)   # nm -> um on write
 gmsh.write(ARGS.out)
 
@@ -195,8 +204,11 @@ _nt, _nc, _ = gmsh.model.mesh.getNodes()
 _pts = _np.array(_nc).reshape(-1, 3)
 _t2i = {int(t): i for i, t in enumerate(_nt)}
 _et, _etag, _en = gmsh.model.mesh.getElements(dim=3)
-_ti = list(_et).index(4)
-_conn = _np.vectorize(_t2i.get)(_np.array(_en[_ti]).reshape(-1, 4))
+_etype = 11 if (11 in list(_et)) else 4
+_nnod = 10 if _etype == 11 else 4
+_ti = list(_et).index(_etype)
+_conn_full = _np.vectorize(_t2i.get)(_np.array(_en[_ti]).reshape(-1, _nnod))
+_conn = _conn_full[:, :4]
 _v = _pts[_conn]
 _a, _b, _c, _d = _v[:, 0], _v[:, 1], _v[:, 2], _v[:, 3]
 _vol = _np.abs(_np.einsum('ij,ij->i', _np.cross(_b - _a, _c - _a), _d - _a)) / 6.0
@@ -208,6 +220,14 @@ print(f"insphere radius: min {_rin.min():.3f}, 0.1st pct {_np.percentile(_rin, 0
       f"1st pct {_np.percentile(_rin, 1):.3f}, median {_np.median(_rin):.3f} nm")
 print(f"  (equilateral {SIZE_MIN:.0f} nm tet has r_in = {_rin_eq:.2f} nm; "
       f"aim for min > {0.65 * _rin_eq:.2f} nm)")
+if _etype == 11:
+    _X10 = _pts[_conn_full]
+    _dev = _np.zeros(len(_X10))
+    for _k, (_ia, _ib) in enumerate([(0, 1), (1, 2), (0, 2), (0, 3), (2, 3), (1, 3)], start=4):
+        _dev = _np.maximum(_dev, _np.linalg.norm(_X10[:, _k] - 0.5 * (_X10[:, _ia] + _X10[:, _ib]), axis=1))
+    _ncurv = int((_dev > 1e-6).sum())
+    print(f"order-2 curved Tet10: {_ncurv} curved surface tets ({100*_ncurv/len(_X10):.1f}%), "
+          f"max mid-edge curvature {_dev.max():.3f} nm")
 _edges = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)]
 _hmax = _np.max([_np.linalg.norm(_v[:, i] - _v[:, j], axis=1) for i, j in _edges], axis=0)
 _cen = _v.mean(axis=1)
@@ -219,7 +239,7 @@ if _far.any():
     print(f"vacuum >200 nm from the wire: median longest edge {_h:.0f} nm "
           f"-> {208.0/_h:.1f} elements per 208 nm wavelength (want >= 2)")
 
-ntet = len(gmsh.model.mesh.getElements(dim=3)[1][0])
+ntet = len(_conn)
 print(f"{ARGS.out}: R={R_wire} nm, total L={L_wire} nm (cyl {L_cyl} nm + 2 caps), "
-      f"{ntet} tetrahedra, near-wire size ~{SIZE_MIN} nm")
+      f"{ntet} {'Tet10' if _etype == 11 else 'Tet4'} elements, near-wire size ~{SIZE_MIN} nm")
 gmsh.finalize()

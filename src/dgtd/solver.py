@@ -43,6 +43,12 @@ def to_cpu(a):
     return xp.asnumpy(a) if GPU else np.asarray(a)
 
 
+from .curved import (
+    build_curved_operators,
+    build_nodes_tet10,
+    detect_curved_tets,
+    orient_tet10,
+)
 from .dg_nodal3d import build_reference_full
 from .dg_geom import geometric_factors, normals_surface, orient_tets
 from .dg_connect import build_face_connectivity
@@ -109,7 +115,11 @@ RK4C = [
 
 # ---------------------------------------------------------------- mesh input
 def read_tets(path, L_wire=L_WIRE, R_wire=R_WIRE):
-    """Nodes (um->nm), tets, and ELEMENT-WISE metal mask from 'silver' group."""
+    """
+    Read tetrahedral mesh (um->nm) and element-wise metal mask from 'silver' group.
+    Automatically handles both order-2 curved Tet10 (Gmsh type 11, shape (K, 10))
+    and order-1 straight Tet4 (Gmsh type 4, shape (K, 4)).
+    """
     import gmsh
     gmsh.initialize()
     gmsh.open(path)
@@ -119,8 +129,16 @@ def read_tets(path, L_wire=L_WIRE, R_wire=R_WIRE):
     tag2idx = {int(t): i for i, t in enumerate(node_tags)}
 
     etypes, etags_list, enodes = gmsh.model.mesh.getElements(dim=3)
-    ti = list(etypes).index(4)
-    EToV = np.vectorize(tag2idx.get)(enodes[ti].reshape(-1, 4)).astype(np.int64)
+    et_list = [int(t) for t in etypes]
+    if 11 in et_list:
+        etype, nnod = 11, 10
+    elif 4 in et_list:
+        etype, nnod = 4, 4
+    else:
+        gmsh.finalize()
+        raise RuntimeError(f"no Tet4 (4) or Tet10 (11) elements found in {path} (got {et_list})")
+    ti = et_list.index(etype)
+    EToV = np.vectorize(tag2idx.get)(enodes[ti].reshape(-1, nnod)).astype(np.int64)
     tag2row = {int(t): i for i, t in enumerate(etags_list[ti])}
 
     metal = np.zeros(len(EToV), dtype=bool)
@@ -131,7 +149,7 @@ def read_tets(path, L_wire=L_WIRE, R_wire=R_WIRE):
             for ent in gmsh.model.getEntitiesForPhysicalGroup(dim, ptag):
                 et, etg, _ = gmsh.model.mesh.getElements(dim, int(ent))
                 for tt, tags in zip(et, etg):
-                    if int(tt) == 4:
+                    if int(tt) == etype:
                         for tg in tags:
                             r = tag2row.get(int(tg))
                             if r is not None:
@@ -140,7 +158,7 @@ def read_tets(path, L_wire=L_WIRE, R_wire=R_WIRE):
 
     if not found:
         print("WARNING: no 'silver' physical group; falling back to centroid test")
-        c = node_coords[EToV].mean(axis=1)
+        c = node_coords[EToV[:, :4]].mean(axis=1)
         r2 = c[:, 1] ** 2 + c[:, 2] ** 2
         half_cyl = max(0.0, L_wire / 2.0 - R_wire)
         metal = (
@@ -286,7 +304,7 @@ def main(mesh_path, total_fs, outdir, snap_every_fs, cfl, clip_pct,
          t_center_fs=T_CENTER_FS, ramp_fs=RAMP_FS, plane_y=PLANE_Y,
          plane_dh=PLANE_DH, profile=SRC_PROFILE,
          x0=SRC_X0, y0=None, b=SRC_B, v=SRC_V,
-         R_wire=R_WIRE, L_wire=L_WIRE, order=ORDER, fp32=FP32,
+         R_wire=R_WIRE, L_wire=L_WIRE, order=ORDER, nodes="warp-blend", fp32=FP32,
          bc="silver-muller", absorber="pml", pml_nm=PML_NM,
          pml_sigma=PML_SIGMA_MAX, pml_alpha=PML_ALPHA,
          zs_nearfield=NEARFIELD_ZS, no_snaps=False):
@@ -297,16 +315,20 @@ def main(mesh_path, total_fs, outdir, snap_every_fs, cfl, clip_pct,
         raise ValueError("the fade-in must finish before closest approach "
                          f"(ramp {ramp_fs} fs > t_center {t_center_fs} fs)")
     DT = xp.float32 if fp32 else xp.float64
-    print(f"backend: {'CuPy/GPU' if GPU else 'NumPy/CPU'}; order p={order}; "
+    print(f"backend: {'CuPy/GPU' if GPU else 'NumPy/CPU'}; order p={order} ({nodes}); "
           f"dtype={'fp32' if fp32 else 'fp64'}; bc={bc}; absorber={absorber}",
           flush=True)
 
-    ref = build_reference_full(order)
+    ref = build_reference_full(order, nodes=nodes)
     Np, Nfp = ref['Np'], ref['Nfp']
     Dr, Ds, Dt = ref['Dr'], ref['Ds'], ref['Dt']
 
-    VX, EToV, metal = read_tets(mesh_path, L_wire=L_wire, R_wire=R_wire)
-    EToV, n_flipped = orient_tets(VX, EToV)
+    VX, EToV_raw, metal = read_tets(mesh_path, L_wire=L_wire, R_wire=R_wire)
+    is_tet10 = (EToV_raw.shape[1] == 10)
+    if is_tet10:
+        EToV_raw, n_flipped = orient_tet10(VX, EToV_raw)
+    else:
+        EToV_raw, n_flipped = orient_tets(VX, EToV_raw)
     if n_flipped:
         print(f"oriented {n_flipped} negatively-signed tetrahedra (J > 0 enforced)",
               flush=True)
@@ -316,11 +338,11 @@ def main(mesh_path, total_fs, outdir, snap_every_fs, cfl, clip_pct,
     hy = float(np.abs(VX[:, 1]).max())
     hz = float(np.abs(VX[:, 2]).max())
 
-    # Identify PML elements from vertex coordinates (convex hull of straight tets)
-    # and reorder elements into contiguous [metal | physical vacuum | PML] blocks
-    # so Drude ADE and CFS-UPML operate on zero-copy slices with no gather/scatter.
+    # Identify PML elements from vertex coordinates and reorder into contiguous
+    # [metal | physical vacuum | PML] blocks so Drude ADE and CFS-UPML operate
+    # on zero-copy slices with no gather/scatter.
     if absorber == "pml" and pml_nm > 0 and pml_sigma > 0:
-        vc = VX[EToV]                                   # (K, 4, 3)
+        vc = VX[EToV_raw[:, :4]]                        # (K, 4, 3)
         pml_elems_init = np.any(
             (np.abs(vc[:, :, 0]) > hx - pml_nm)
             | (np.abs(vc[:, :, 1]) > hy - pml_nm)
@@ -328,19 +350,48 @@ def main(mesh_path, total_fs, outdir, snap_every_fs, cfl, clip_pct,
             axis=1,
         )
     else:
-        pml_elems_init = np.zeros(len(EToV), dtype=bool)
+        pml_elems_init = np.zeros(len(EToV_raw), dtype=bool)
 
-    _, EToV, metal, _, K_metal, K_phys = reorder_elements(EToV, metal, pml_elems_init)
+    _, EToV_raw, metal, _, K_metal, K_phys = reorder_elements(EToV_raw, metal, pml_elems_init)
+    EToV = EToV_raw[:, :4]
+    EToV10 = EToV_raw if is_tet10 else None
     K = EToV.shape[0]
     K_pml = K - K_phys
-    print(f"mesh: {K} tets (metal {K_metal}, phys-vac {K_phys - K_metal}, PML {K_pml}), "
+    print(f"mesh: {K} {'Tet10' if is_tet10 else 'Tet4'} "
+          f"(metal {K_metal}, phys-vac {K_phys - K_metal}, PML {K_pml}), "
           f"Np={Np} -> {K*Np} nodes", flush=True)
 
-    x, y, z = build_nodes_highorder(VX, EToV, ref)
+    # Build nodal coordinates (quadratic isoparametric on Tet10, affine on Tet4)
+    if is_tet10:
+        is_curved, curv_dev = detect_curved_tets(VX, EToV10)
+        x, y, z = build_nodes_tet10(VX, EToV10, ref)
+    else:
+        is_curved = np.zeros(K, dtype=bool)
+        x, y, z = build_nodes_highorder(VX, EToV, ref)
+
     rx, ry, rz, sx, sy, sz, tx, ty, tz, J = geometric_factors(x, y, z, Dr, Ds, Dt)
     nx, ny, nz, sJ, Fscale, _ = normals_surface(x, y, z, Dr, Ds, Dt, ref['fmask'], Nfp)
     vmapM, vmapP, EToE, EToF = build_face_connectivity(EToV, x, y, z, ref['fmask'], Nfp)
     mapB = (vmapM == vmapP)
+
+    curved_ops = None
+    if is_tet10 and np.any(is_curved):
+        t_c0 = time.time()
+        curved_idx = np.where(is_curved)[0]
+        curved_ops = build_curved_operators(VX, EToV10, curved_idx, ref)
+        # Report exact curved vs straight metal volume recovery
+        vt_m = VX[EToV[:K_metal]]
+        vol_lin_m = np.abs(np.einsum('ij,ij->i', np.cross(vt_m[:, 1] - vt_m[:, 0], vt_m[:, 2] - vt_m[:, 0]),
+                                     vt_m[:, 3] - vt_m[:, 0])) / 6.0
+        vol_tot_curv = vol_lin_m.copy()
+        in_m = curved_idx < K_metal
+        vol_tot_curv[curved_idx[in_m]] = curved_ops['vol_curved'][in_m]
+        vol_exact = np.pi * (R_wire ** 2) * (L_wire - 2.0 * R_wire) + (4.0 / 3.0) * np.pi * (R_wire ** 3)
+        print(f"curved Tet10: {len(curved_idx)} surface tets ({100*len(curved_idx)/K:.1f}%), "
+              f"min J_q={curved_ops['J_min']:.3f}, built in {time.time() - t_c0:.1f} s", flush=True)
+        print(f"silver volume: straight {100*(vol_lin_m.sum()/vol_exact - 1):+.2f}% -> "
+              f"curved {100*(vol_tot_curv.sum()/vol_exact - 1):+.3f}% vs analytic capsule",
+              flush=True)
 
     # CFL from true geometric insphere (clip_pct=0 = strict minimum by default)
     vt = VX[EToV]
@@ -408,18 +459,20 @@ def main(mesh_path, total_fs, outdir, snap_every_fs, cfl, clip_pct,
     ws = FastDGTDWorkspace(
         op_np, K_metal=K_metal, K_phys=K_phys, wp2=WP2, gamma=GAMMA,
         bc=bc, absorber=absorber, pml_coeffs=pml_coeffs, pml_alpha=pml_alpha,
-        sponge_sigma=sponge_sigma, src_params=src_params, xp=xp, dtype=DT,
+        sponge_sigma=sponge_sigma, src_params=src_params,
+        curved_ops=curved_ops, xp=xp, dtype=DT,
     )
     z_start = -v * t_center_fs * c_phys
     print(f"source: {profile} charge, v={v}c, x0={x0} nm, y0={y0} nm, "
           f"sigma={SIGMA_E} nm; starts at z={z_start:.0f} nm "
           f"({t_center_fs} fs before closest approach), fade-in {ramp_fs} fs",
           flush=True)
-    print(f"engine: {'fused CuPy kernels + batched cuBLAS GEMMs' if GPU else 'batched NumPy BLAS GEMMs'}",
-          flush=True)
+    print(f"engine: {'fused CuPy kernels + batched cuBLAS GEMMs' if GPU else 'batched NumPy BLAS GEMMs'}"
+          f"{' + curved Tet10' if curved_ops is not None else ''}", flush=True)
 
     def sampler(pts):
-        s_ = PointSampler(VX, EToV, ref, order, pts, xp=xp, dtype=DT)
+        s_ = PointSampler(VX, EToV, ref, order, pts, xp=xp, dtype=DT,
+                          EToV10=EToV10, is_curved=is_curved)
         if s_.n_missing:
             print(f"  NOTE: {s_.n_missing} of {len(pts)} sample points lie "
                   "outside the mesh and read as 0", flush=True)
@@ -469,7 +522,10 @@ def main(mesh_path, total_fs, outdir, snap_every_fs, cfl, clip_pct,
 
     info = dict(t_center_fs=t_center_fs, ramp_fs=ramp_fs, v=v,
                 x0=x0, y0=y0, b=y0 - R_wire, sigma_e=SIGMA_E, profile=profile,
-                order=order, fp32=bool(fp32), R=R_wire, L=L_wire,
+                order=order, nodes=nodes, fp32=bool(fp32),
+                mesh_order=2 if is_tet10 else 1,
+                n_curved_tets=int(is_curved.sum()),
+                R=R_wire, L=L_wire,
                 plane_y=plane_y, plane_dh=plane_dh, zs_nearfield=zs_nearfield,
                 e_unit_V_per_nm=E_UNIT_V_PER_NM,
                 half_extent_nm=[hx, hy, hz], pml_nm=pml_nm,
@@ -568,6 +624,8 @@ if __name__ == "__main__":
     ap.add_argument("--R", type=float, default=R_WIRE, help="nanowire radius in nm")
     ap.add_argument("--L", type=float, default=L_WIRE, help="nanowire total length in nm")
     ap.add_argument("--order", type=int, default=ORDER, help="DG polynomial order (3 or 4)")
+    ap.add_argument("--nodes", choices=["warp-blend", "equispaced"], default="warp-blend",
+                    help="reference tetrahedron interpolation nodes (default: warp-blend)")
     ap.add_argument("--fp32", action="store_true", default=FP32,
                     help="use single precision (fast on consumer RTX GPUs)")
     ap.add_argument("--bc", choices=["silver-muller", "pec"], default="silver-muller",
@@ -591,7 +649,7 @@ if __name__ == "__main__":
          t_center_fs=a.t_center, ramp_fs=a.ramp_fs, plane_y=a.plane_y,
          plane_dh=a.plane_dh, profile=a.source,
          x0=a.x0, y0=y0_val, b=a.b, v=a.v,
-         R_wire=a.R, L_wire=a.L, order=a.order, fp32=a.fp32,
+         R_wire=a.R, L_wire=a.L, order=a.order, nodes=a.nodes, fp32=a.fp32,
          bc=a.bc, absorber=a.absorber, pml_nm=a.pml_nm,
          pml_sigma=a.pml_sigma, pml_alpha=a.pml_alpha,
          zs_nearfield=a.zs, no_snaps=a.no_snaps)

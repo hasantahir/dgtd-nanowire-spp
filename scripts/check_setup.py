@@ -48,7 +48,7 @@ print("\n--- solver modules ---")
 here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, here)
 for mod in ("dgtd.dg_nodal3d", "dgtd.dg_geom", "dgtd.dg_connect",
-            "dgtd.pml", "dgtd.kernels", "dgtd.sampling", "dgtd.source", "dgtd.analysis"):
+            "dgtd.curved", "dgtd.pml", "dgtd.kernels", "dgtd.sampling", "dgtd.source", "dgtd.analysis"):
     try:
         importlib.import_module(mod); good(f"{mod}.py")
     except Exception as e:

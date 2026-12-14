@@ -24,7 +24,8 @@ Runs on CUDA via CuPy, with an automatic NumPy fallback.
 | permittivity | Drude, ħω_p = 9.17 eV, ħγ = 21 meV, ε_∞ = 1 |
 | electron | v = 0.4c (≈47 keV), impact parameter b = 5 nm, x₀ = 0.36 µm (configurable via `--x0`, `--y0`, `--v`) |
 | source | Gaussian charge, σ_e = 5 nm, **scattered-field** formulation; starts 15 fs (1.8 µm) away, faded in over 5 fs |
-| basis | nodal DG, polynomial order p = 3 (4 supported) |
+| basis | nodal DG with **Warburton Warp-and-Blend nodes**, polynomial order p = 3 (4 supported via `--order 4`) |
+| geometry | **order-2 curved isoparametric Tet10** on the nanowire surface (exact quadrature operators), straight affine Tet4 in bulk vacuum/PML |
 | integrator | 5-stage low-storage Runge–Kutta (Carpenter–Kennedy), strict CFL (`--clip-pct 0`) |
 | flux & BC | upwind vacuum flux + **3D CFS-UPML** absorbing layer + **Silver–Müller** outgoing outer wall |
 
@@ -182,6 +183,7 @@ src/dgtd/
   dg_nodal3d.py   reference tetrahedron: Jacobi basis, Vandermonde, mass, LIFT
   dg_geom.py      geometric factors, unit-normal surface Jacobians, tet orientation
   dg_connect.py   vectorised face-node connectivity (vmapM / vmapP)
+  curved.py       order-2 isoparametric Tet10 quadrature operators (Dx/Dy/Dz, face-quad LIFT)
   pml.py          3D CFS-UPML absorbing layer (faces, edges, corners)
   kernels.py      batched-GEMM + fused CuPy ElementwiseKernel engine, contiguous reordering
   sampling.py     multi-threaded point location and exact evaluation of the DG solution

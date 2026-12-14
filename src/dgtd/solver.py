@@ -66,7 +66,7 @@ T_CENTER_FS     = 15.0                    # matches Movie_DGTD.mp4 (~-14.5 fs st
 RAMP_FS         = 5.0                     # smooth C2 fade-in of the incident field
 TOTAL_FS        = 200.0                   # matches paper SI Sec. S7.C (200 fs)
 E_UNIT_V_PER_NM = 1.439964547             # e / (4 pi eps0 nm^2) in V/nm
-C_CFL           = 0.35
+C_CFL           = 4.0                     # RK4(5) safe CFL for r_in/(N+1)^2 (>2x below worst-case PEC limit ~8.6)
 PML_NM          = 300.0                   # absorber thickness, matches make_mesh.py
 PML_SIGMA_MAX   = 0.09                    # UPML cubic peak conductivity (nm^-1)
 PML_ALPHA       = 5e-4                    # CFS shift (nm^-1) to prevent DC drift
@@ -74,8 +74,8 @@ SPONGE_SIGMA    = 0.15                    # legacy isotropic sponge peak (nm^-1)
 PLANE_Y         = 0.0                     # snapshot plane (contains the wire axis)
 PLANE_DH        = 4.0                     # snapshot grid spacing, nm
 NEARFIELD_ZS    = 30.0                    # z_s for Fig. 2(i) probe (R < z_s < 2pi c/wp)
-REC_EVERY       = 20                      # record line probes every Nth step
-FP32            = False                   # True: fast on consumer RTX cards
+REC_EVERY       = 10                      # record line probes every Nth step (~0.005 fs at cfl=4)
+FP32            = False                   # True: ~10-20x faster on RTX GPUs
 
 c_phys = 299.792458
 hbar   = 6.582119569e-16
@@ -482,7 +482,8 @@ def main(mesh_path, total_fs, outdir, snap_every_fs, cfl, clip_pct,
 
     snap_every = max(1, int(snap_every_fs * c_phys / dt)) if plane_s is not None else 0
     nfill = 0
-    t0 = time.time()
+    t_start = time.time()
+    t0 = None                                       # started after step 0 (excludes CUDA JIT warmup)
     for step in range(nsteps):
         tsim = step * dt
         for i in range(5):
@@ -498,26 +499,29 @@ def main(mesh_path, total_fs, outdir, snap_every_fs, cfl, clip_pct,
             Ew_line[ir] = to_cpu(wire_s.magnitude(ws.U[3], ws.U[4], ws.U[5])).astype(np.float32)
             Ez_nf[ir]   = float(to_cpu(nf_s(ws.U[5]))[0])
 
-        if snap_every and step % snap_every == 0:
+        do_snap = bool(snap_every and step % snap_every == 0)
+        do_log = do_snap or (not snap_every and step % max(1, nsteps // 20) == 0)
+        if do_snap:
             Emag = plane_s.magnitude(ws.U[3], ws.U[4], ws.U[5]).reshape(GX.shape)
             np.savez_compressed(
                 os.path.join(outdir, f"plane_{step:07d}.npz"),
                 E=to_cpu(Emag).astype(np.float32), t_fs=tnew / c_phys)
+        if do_log:
             mE = float(to_cpu(xp.max(xp.abs(ws.U[5]))))
-            el = time.time() - t0
-            rate = (step + 1) / max(el, 1e-9)
-            eta = (nsteps - step) / max(rate, 1e-9) / 3600
-            print(f"step {step}/{nsteps} t={tnew/c_phys - t_center_fs:+7.3f} fs "
-                  f"max|Ez|={mE:.3e} {rate:.1f} step/s ETA {eta:.1f} h",
-                  flush=True)
-        elif not snap_every and step % max(1, nsteps // 20) == 0:
-            mE = float(to_cpu(xp.max(xp.abs(ws.U[5]))))
-            el = time.time() - t0
-            rate = (step + 1) / max(el, 1e-9)
-            eta = (nsteps - step) / max(rate, 1e-9) / 3600
-            print(f"step {step}/{nsteps} t={tnew/c_phys - t_center_fs:+7.3f} fs "
-                  f"max|Ez|={mE:.3e} {rate:.1f} step/s ETA {eta:.1f} h",
-                  flush=True)
+            if step == 0 or t0 is None:
+                print(f"step {step}/{nsteps} t={tnew/c_phys - t_center_fs:+7.3f} fs "
+                      f"max|Ez|={mE:.3e} (JIT warmup)", flush=True)
+            else:
+                el = time.time() - t0
+                rate = step / max(el, 1e-9)
+                eta = (nsteps - step) / max(rate, 1e-9) / 3600
+                print(f"step {step}/{nsteps} t={tnew/c_phys - t_center_fs:+7.3f} fs "
+                      f"max|Ez|={mE:.3e} {rate:.1f} step/s ETA {eta:.2f} h",
+                      flush=True)
+        if step == 0:
+            if GPU:
+                xp.cuda.Stream.null.synchronize()
+            t0 = time.time()
 
     np.savez_compressed(os.path.join(outdir, "eels_line.npz"),
                         t=tarr[:nfill], z=z_line, Ez=Ez_line[:nfill],
@@ -530,7 +534,7 @@ def main(mesh_path, total_fs, outdir, snap_every_fs, cfl, clip_pct,
                         t=tarr[:nfill], Ez=Ez_nf[:nfill],
                         x0=x0, y0=nf_y, zs=zs_nearfield,
                         t_center=t_center_fs * c_phys)
-    print(f"done in {(time.time() - t0) / 3600:.2f} h", flush=True)
+    print(f"done in {(time.time() - t_start) / 3600:.2f} h", flush=True)
 
 
 if __name__ == "__main__":

@@ -10,7 +10,7 @@ import pytest
 
 from dgtd import build_reference_full, geometric_factors, normals_surface
 from dgtd.dg_connect import build_face_connectivity
-from dgtd.solver import make_rhs
+from dgtd.solver import C_CFL, RK4A, RK4B, make_rhs
 
 
 def _assemble_operator(N=2, bc="silver-muller"):
@@ -91,3 +91,32 @@ def test_spectral_radius_finite():
     A = _assemble_operator(N=2, bc="silver-muller")
     rho = np.abs(np.linalg.eigvals(A)).max()
     assert np.isfinite(rho) and rho > 0
+
+
+@pytest.mark.parametrize("bc", ["silver-muller", "pec"])
+def test_default_cfl_is_strictly_inside_rk4_stability_region(bc):
+    """Default C_CFL at p=3 must keep |R(dt * lambda)| <= 1 for every eigenvalue."""
+    N = 3
+    A = _assemble_operator(N=N, bc=bc)
+    ev = np.linalg.eigvals(A)
+    P = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0],
+                  [0, 0, 1], [1, 1, 1.]], float) * 40
+    EToV = np.array([[0, 1, 2, 3], [1, 2, 3, 4]])
+    v = P[EToV]
+    vol = np.abs(np.einsum('ij,ij->i', np.cross(v[:, 1] - v[:, 0], v[:, 2] - v[:, 0]),
+                           v[:, 3] - v[:, 0])) / 6.0
+    ta = lambda a, b, c: 0.5 * np.linalg.norm(np.cross(b - a, c - a), axis=1)
+    Atot = (ta(v[:, 0], v[:, 1], v[:, 2]) + ta(v[:, 0], v[:, 1], v[:, 3])
+            + ta(v[:, 1], v[:, 2], v[:, 3]) + ta(v[:, 0], v[:, 2], v[:, 3]))
+    r_in_min = float((3.0 * vol / Atot).min())
+    dt = C_CFL * r_in_min / (N + 1) ** 2
+
+    def rk4_amp(z):
+        u = 1.0 + 0j; res = 0.0 + 0j
+        for a, b in zip(RK4A, RK4B):
+            res = a * res + z * u
+            u = u + b * res
+        return abs(u)
+
+    max_amp = max(rk4_amp(dt * lam) for lam in ev)
+    assert max_amp <= 1.0 + 1e-12, f"default C_CFL={C_CFL} unstable for {bc}: max |R|={max_amp}"

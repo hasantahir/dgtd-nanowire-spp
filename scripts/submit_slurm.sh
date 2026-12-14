@@ -41,7 +41,7 @@ srun python -m dgtd.solver paper_mesh.msh \
      --ramp-fs 5.0 \
      --outdir "$SCRATCH" \
      --snap-fs 0.25 \
-     --cfl 0.35 \
+     --cfl 4.0 \
      --clip-pct 0.0
 
 # post-process on the same node (CPU work, cheap)

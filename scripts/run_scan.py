@@ -49,7 +49,7 @@ def main():
     ap.add_argument("--b", type=float, default=5.0)
     ap.add_argument("--R", type=float, default=15.0)
     ap.add_argument("--L", type=float, default=1200.0)
-    ap.add_argument("--cfl", type=float, default=0.35)
+    ap.add_argument("--cfl", type=float, default=4.0)
     ap.add_argument("--clip-pct", type=float, default=0.0)
     ap.add_argument("--fp32", action="store_true")
     ap.add_argument("--parallel", type=int, default=1,

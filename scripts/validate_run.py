@@ -200,12 +200,16 @@ if __name__ == "__main__":
     ap.add_argument("--ramp-fs", type=float, default=5.0)
     ap.add_argument("--outdir", default="validate_out")
     ap.add_argument("--clip-pct", type=float, default=0.0)
-    ap.add_argument("--cfl", type=float, default=0.35)
+    ap.add_argument("--cfl", type=float, default=4.0)
+    ap.add_argument("--fp32", action="store_true",
+                    help="run solver in single precision (~10-20x faster on RTX GPUs)")
     ap.add_argument("--check-only", action="store_true")
     a = ap.parse_args()
 
     if not a.check_only:
-        run(a.mesh, a.t_center + a.after, a.outdir,
-            ["--clip-pct", str(a.clip_pct), "--cfl", str(a.cfl),
-             "--t-center", str(a.t_center), "--ramp-fs", str(a.ramp_fs)])
+        extra = ["--clip-pct", str(a.clip_pct), "--cfl", str(a.cfl),
+                 "--t-center", str(a.t_center), "--ramp-fs", str(a.ramp_fs)]
+        if a.fp32:
+            extra.append("--fp32")
+        run(a.mesh, a.t_center + a.after, a.outdir, extra)
     sys.exit(0 if check(a.outdir) else 1)

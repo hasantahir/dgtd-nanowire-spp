@@ -16,7 +16,7 @@ TOTAL_FS=${TOTAL_FS:-200.0}
 T_CENTER=${T_CENTER:-15.0}
 RAMP_FS=${RAMP_FS:-5.0}
 SNAP_FS=${SNAP_FS:-0.25}
-CFL=${CFL:-0.35}
+CFL=${CFL:-4.0}
 CLIP_PCT=${CLIP_PCT:-0.0}
 FP32=${FP32:-0}                  # set FP32=1 for ~10-20x speedup on RTX GPUs
 MESH=${MESH:-paper_mesh.msh}

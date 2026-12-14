@@ -1,16 +1,29 @@
-# simulation output
+# simulation output & results
+out/
 out_*/
+scan_out/
+scan_*/
+results/
+results_*/
 validate_out/
 frames/
 frames_ho/
+x0_*nm/
+run_info.json
 *.npz
+*.npy
+*.h5
+*.hdf5
 *.msh
+*.vtk
+*.vtu
 *.mp4
+*.gif
 *.png
 !docs/*.png
 
 # logs
-dgtd_*.log
+*.log
 *.out
 *.err
 

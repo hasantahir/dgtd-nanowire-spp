@@ -171,8 +171,9 @@ and fade-in.
 
 The explicit timestep is set by the **smallest** element (`--clip-pct 0` by
 default for strict stability), so mesh quality translates directly into
-wall-clock time. `make_mesh.py` reports the achieved insphere statistics; aim
-for a minimum above ~1.5 nm.
+wall-clock time. `make_mesh.py` reports the achieved insphere statistics; for
+5 nm near-wire elements (equilateral bound 1.02 nm), aim for a minimum above
+~0.65 nm.
 
 ## Layout
 

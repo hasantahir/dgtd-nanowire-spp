@@ -3,15 +3,16 @@ make_mesh.py — silver nanowire mesh for the DGTD SPP simulation.
 Zhao et al., Phys. Rev. B 113, 085425 (2026), Fig. 2 & SI Sec. S7.C geometry.
 
   R = 15 nm (or --R 30 for Fig. S4), total tip-to-tip length L = 1.2 um,
-  hemispherical caps (cylinder length L - 2R, cap centers at +-(L/2 - R))
-  physical domain 1.8 x 0.6 x 1.2 um (y matches SI Sec. S7.C; z widened for
-  xz-plane radiation snapshots and EELS trajectory), PML margin 0.3 um per side
-  written in micrometres (the solver scales x1000 -> nm)
+  hemispherical caps built via a clean 2D-profile revolution around the x-axis
+  (avoids OpenCASCADE sphere-pole / cylinder-seam sliver triangles),
+  physical domain 1.8 x 0.6 x 1.2 um, PML margin 0.3 um per side,
+  written in micrometres (the solver scales x1000 -> nm).
 
 Run:
   python scripts/make_mesh.py [--R 15] [--L 1200] [--vacuum-size 50] [--out paper_mesh.msh]
 """
 import argparse
+import math
 import sys
 import gmsh
 
@@ -42,7 +43,6 @@ gmsh.initialize([sys.argv[0]] + _gmsh_argv)
 gmsh.option.setNumber("General.NumThreads", ARGS.threads)
 gmsh.model.add(f"Ag_Nanowire_R{int(ARGS.R)}")
 
-# OCC robustness: the cylinder+sphere fuse can hit orientation warnings
 gmsh.option.setNumber("Geometry.OCCFixDegenerated", 1)
 gmsh.option.setNumber("Geometry.OCCFixSmallEdges", 1)
 gmsh.option.setNumber("Geometry.OCCFixSmallFaces", 1)
@@ -68,12 +68,35 @@ DIST_MAX = 250.0
 VACUUM_SIZE = ARGS.vacuum_size
 
 # ---------------------------------------------------------------- geometry
-# Hemispherical caps centered at +-(L_wire/2 - R_wire) so the total tip-to-tip
-# length is EXACTLY L_wire (tips at +-L_wire/2 = +-600 nm, matching Fig. 2f/3g).
-cyl       = gmsh.model.occ.addCylinder(-L_cyl / 2, 0, 0, L_cyl, 0, 0, R_wire)
-cap_left  = gmsh.model.occ.addSphere(-L_cyl / 2, 0, 0, R_wire)
-cap_right = gmsh.model.occ.addSphere( L_cyl / 2, 0, 0, R_wire)
-gmsh.model.occ.fuse([(3, cyl)], [(3, cap_left), (3, cap_right)])
+# Build the hemispherically capped capsule by revolving a clean 2D half-stadium
+# profile in the xy-plane around the x-axis. Compared with fusing a cylinder
+# and two spheres, this eliminates pinched OpenCASCADE pole/seam edges at the
+# cylinder-cap junctions and keeps total tip-to-tip length EXACTLY L_wire.
+hc = 0.5 * L_cyl
+p_left_tip  = gmsh.model.occ.addPoint(-hc - R_wire, 0.0,    0.0)
+p_left_top  = gmsh.model.occ.addPoint(-hc,          R_wire, 0.0)
+p_right_top = gmsh.model.occ.addPoint( hc,          R_wire, 0.0)
+p_right_tip = gmsh.model.occ.addPoint( hc + R_wire, 0.0,    0.0)
+c_left      = gmsh.model.occ.addPoint(-hc,          0.0,    0.0)
+c_right     = gmsh.model.occ.addPoint( hc,          0.0,    0.0)
+
+arc_left  = gmsh.model.occ.addCircleArc(p_left_tip,  c_left,  p_left_top)
+top_line  = gmsh.model.occ.addLine(p_left_top,  p_right_top)
+arc_right = gmsh.model.occ.addCircleArc(p_right_top, c_right, p_right_tip)
+axis_line = gmsh.model.occ.addLine(p_right_tip, p_left_tip)
+
+profile_loop = gmsh.model.occ.addCurveLoop([arc_left, top_line, arc_right, axis_line])
+profile_surf = gmsh.model.occ.addPlaneSurface([profile_loop])
+rev = gmsh.model.occ.revolve([(2, profile_surf)], 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 2.0 * math.pi)
+wire_vols_init = [tag for dim, tag in rev if dim == 3]
+if len(wire_vols_init) != 1:
+    raise RuntimeError(f"expected 1 revolved wire volume, got {wire_vols_init}")
+wire_init = wire_vols_init[0]
+
+# Remove the temporary 2D profile surface and arc-center points so no stray
+# internal surface is meshed inside the wire.
+gmsh.model.occ.remove([(2, profile_surf), (1, axis_line), (0, c_left), (0, c_right)],
+                      recursive=False)
 gmsh.model.occ.synchronize()
 try:
     gmsh.model.occ.healShapes()
@@ -89,7 +112,7 @@ tot_z = d_PhyD_z + 2 * d_PML
 total_box = gmsh.model.occ.addBox(-tot_x / 2, -tot_y / 2, -tot_z / 2,
                                   tot_x, tot_y, tot_z)
 
-gmsh.model.occ.fragment([(3, total_box)], [(3, phy_box), (3, cyl)])
+gmsh.model.occ.fragment([(3, total_box)], [(3, phy_box), (3, wire_init)])
 gmsh.model.occ.synchronize()
 
 # ------------------------------------------- find the wire volume AFTER fragment
@@ -112,7 +135,7 @@ wire_surfaces = [t for (d, t) in
                  gmsh.model.getBoundary([(3, wire_vol)], oriented=False)]
 print("wire surfaces found:", wire_surfaces)
 if not wire_surfaces:
-    raise RuntimeError("wire surface list empty — boolean union failed")
+    raise RuntimeError("wire surface list empty — revolution/fragment failed")
 
 gmsh.model.mesh.field.add("Distance", 1)
 try:
@@ -145,21 +168,28 @@ gmsh.option.setNumber("Mesh.MeshSizeMax", SIZE_MAX)
 gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 0)
 gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0)
 gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 0)
-gmsh.option.setNumber("Mesh.Algorithm3D", 1)
+
+# Frontal-Delaunay 2D gives uniform, near-equilateral triangles on curved caps;
+# HXT (10) is Gmsh's parallel 3D Delaunay mesher (uses all CPU threads).
+gmsh.option.setNumber("Mesh.Algorithm", 6)
+gmsh.option.setNumber("Mesh.Algorithm3D", 10)
 gmsh.option.setNumber("Mesh.OptimizeThreshold", 0.5)
 
-# Generate 2D surface mesh + smooth BEFORE 3D generation and Netgen passes so
-# 2D vertex motion can never create slivers or inverted tets afterwards.
+# Generate and smooth 2D surface mesh BEFORE 3D meshing, then combine Gmsh's
+# built-in optimizer, Netgen, and Relocate3D to eliminate worst-case slivers.
 gmsh.model.mesh.generate(2)
 gmsh.model.mesh.optimize("Laplace2D")
 gmsh.model.mesh.generate(3)
-for _ in range(3):
+gmsh.model.mesh.optimize("Gmsh")
+for _ in range(2):
     gmsh.model.mesh.optimize("Netgen")
+    gmsh.model.mesh.optimize("Relocate3D")
+gmsh.model.mesh.optimize("Gmsh")
 
 gmsh.option.setNumber("Mesh.ScalingFactor", 0.001)   # nm -> um on write
 gmsh.write(ARGS.out)
 
-# report the min insphere: this is what sets the timestep
+# report insphere statistics: min insphere sets the strict explicit timestep
 import numpy as _np
 _nt, _nc, _ = gmsh.model.mesh.getNodes()
 _pts = _np.array(_nc).reshape(-1, 3)
@@ -173,9 +203,11 @@ _vol = _np.abs(_np.einsum('ij,ij->i', _np.cross(_b - _a, _c - _a), _d - _a)) / 6
 _ar = lambda p, q, r: 0.5 * _np.linalg.norm(_np.cross(q - p, r - p), axis=1)
 _A = _ar(_a, _b, _c) + _ar(_a, _b, _d) + _ar(_b, _c, _d) + _ar(_a, _c, _d)
 _rin = 3.0 * _vol / _A
-print(f"insphere radius: min {_rin.min():.3f}, 1st pct "
-      f"{_np.percentile(_rin, 1):.3f}, median {_np.median(_rin):.3f} nm")
-print("  (min insphere sets the strict timestep; aim for > ~1.5 nm)")
+_rin_eq = SIZE_MIN / (2.0 * math.sqrt(6.0))
+print(f"insphere radius: min {_rin.min():.3f}, 0.1st pct {_np.percentile(_rin, 0.1):.3f}, "
+      f"1st pct {_np.percentile(_rin, 1):.3f}, median {_np.median(_rin):.3f} nm")
+print(f"  (equilateral {SIZE_MIN:.0f} nm tet has r_in = {_rin_eq:.2f} nm; "
+      f"aim for min > {0.65 * _rin_eq:.2f} nm)")
 _edges = [(0, 1), (0, 2), (0, 3), (1, 2), (1, 3), (2, 3)]
 _hmax = _np.max([_np.linalg.norm(_v[:, i] - _v[:, j], axis=1) for i, j in _edges], axis=0)
 _cen = _v.mean(axis=1)

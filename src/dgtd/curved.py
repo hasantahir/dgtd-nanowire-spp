@@ -128,8 +128,13 @@ def build_nodes_tet10(VX, EToV10, ref, chunk=50000):
 def build_curved_operators(VX, EToV10, curved_idx, ref, quad_order=None, chunk=2000):
     """
     Assemble exact quadrature-based volume differentiation (Dx, Dy, Dz) and
-    face-quadrature surface lift (LIFT_q, P_face, nx_q, ny_q, nz_q, wsJ_q)
-    for the subset of curved elements `curved_idx`.
+    factored face-quadrature surface lift (Minv, Lq_all, P_face, nx_q, ny_q,
+    nz_q, wsJ_q) for the subset of curved elements `curved_idx`.
+
+    Factoring LIFT_q = Minv @ Lq_all^T keeps the shared (4*Nqf, Np) face
+    quadrature basis separate from per-element (K_c, Np, Np) inverse mass
+    matrices Minv — mathematically identical while cutting GPU memory traffic
+    and storage by ~5x at p=3.
 
     Returns a dictionary of NumPy float64 arrays ready for FastDGTDWorkspace.
     """
@@ -172,7 +177,7 @@ def build_curved_operators(VX, EToV10, curved_idx, ref, quad_order=None, chunk=2
     Dx = np.empty((K_c, Np, Np), dtype=float)
     Dy = np.empty((K_c, Np, Np), dtype=float)
     Dz = np.empty((K_c, Np, Np), dtype=float)
-    LIFT_q = np.empty((K_c, Np, 4 * Nqf), dtype=float)
+    Minv_all = np.empty((K_c, Np, Np), dtype=float)
     nx_q = np.empty((K_c, 4 * Nqf), dtype=float)
     ny_q = np.empty((K_c, 4 * Nqf), dtype=float)
     nz_q = np.empty((K_c, 4 * Nqf), dtype=float)
@@ -181,7 +186,6 @@ def build_curved_operators(VX, EToV10, curved_idx, ref, quad_order=None, chunk=2
     J_min = np.inf
 
     Lq_T = np.ascontiguousarray(Lq.T)                             # (Np, Nq)
-    Lq_all_T = np.ascontiguousarray(Lq_all.T)                   # (Np, 4*Nqf)
 
     for start in range(0, K_c, chunk):
         sl = slice(start, min(start + chunk, K_c))
@@ -213,8 +217,8 @@ def build_curved_operators(VX, EToV10, curved_idx, ref, quad_order=None, chunk=2
                  + np.matmul(Lq_T[None, :, :] * c2[:, None, :], Ltq))
             out_D[sl] = np.matmul(Minv, S)
 
-        # Exact curved surface lift M_k^{-1} @ L_face^T
-        LIFT_q[sl] = np.matmul(Minv, Lq_all_T[None, :, :])
+        # Store per-element inverse mass matrix M_k^{-1} (factored lift: M_k^{-1} @ (L_face^T @ fq))
+        Minv_all[sl] = Minv
 
         # Face-quadrature normals and weighted surface Jacobians
         for f in range(4):
@@ -233,8 +237,9 @@ def build_curved_operators(VX, EToV10, curved_idx, ref, quad_order=None, chunk=2
     return dict(
         curved_idx=curved_idx,
         Dx=Dx, Dy=Dy, Dz=Dz,
+        Minv=Minv_all,
+        Lq_all=np.ascontiguousarray(Lq_all),
         P_face=P_face,
-        LIFT_q=LIFT_q,
         nx_q=nx_q, ny_q=ny_q, nz_q=nz_q, wsJ_q=wsJ_q,
         Nqf=Nqf,
         vol_curved=vol_curved,

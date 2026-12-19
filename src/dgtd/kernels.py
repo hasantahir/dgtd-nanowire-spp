@@ -48,6 +48,109 @@ def reorder_elements(EToV, metal, pml_elems):
 
 # ---------------------------------------------------------------- CuPy kernels
 _CUPY_KERNELS = {}
+_CUPY_RAW_KERNELS = {}
+
+
+def _get_cupy_curved_raw_kernels(cp, dtype, idx_dtype):
+    """Compile and cache coalesced CUDA RawKernels for curved Tet10 elements."""
+    t_c = "float" if np.dtype(dtype) == np.float32 else "double"
+    i_c = "int" if np.dtype(idx_dtype) == np.int32 else "long long"
+    key = (t_c, i_c)
+    if key in _CUPY_RAW_KERNELS:
+        return _CUPY_RAW_KERNELS[key]
+
+    gather_src = f"""
+    extern "C" __global__
+    void dgtd_curved_gather_transpose(
+        const {t_c}* __restrict__ U,
+        const {t_c}* __restrict__ rlift,
+        const {i_c}* __restrict__ idx,
+        {t_c}* __restrict__ Uc_T,
+        {t_c}* __restrict__ Rc_T,
+        const long long K,
+        const long long K_c,
+        const int Np
+    ) {{
+        long long kc = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+        if (kc >= K_c) return;
+        int j = (int)blockIdx.y;
+        long long e = (long long)idx[kc];
+        long long sU  = K * Np;
+        long long sNK = (long long)Np * K_c;
+        long long dst   = (long long)j * K_c + kc;
+        long long src_u = e * Np + j;
+        long long src_r = kc * Np + j;
+        for (int c = 0; c < 6; ++c) {{
+            Uc_T[c * sNK + dst] = U[c * sU + src_u];
+            Rc_T[c * sNK + dst] = rlift[c * sNK + src_r];
+        }}
+    }}
+    """
+
+    vol_lift_src = f"""
+    extern "C" __global__
+    void dgtd_curved_vol_lift(
+        const {t_c}* __restrict__ Dx_T,
+        const {t_c}* __restrict__ Dy_T,
+        const {t_c}* __restrict__ Dz_T,
+        const {t_c}* __restrict__ Minv_T,
+        const {t_c}* __restrict__ Uc_T,
+        const {t_c}* __restrict__ Rc_T,
+        const {i_c}* __restrict__ idx,
+        {t_c}* __restrict__ dU,
+        const long long K,
+        const long long K_c,
+        const int Np
+    ) {{
+        long long kc = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+        if (kc >= K_c) return;
+        int i = (int)blockIdx.y;
+        long long sU  = K * Np;
+        long long sNK = (long long)Np * K_c;
+        long long row_base = (long long)i * Np * K_c + kc;
+
+        {t_c} a0 = ({t_c})0, a1 = ({t_c})0, a2 = ({t_c})0;
+        {t_c} a3 = ({t_c})0, a4 = ({t_c})0, a5 = ({t_c})0;
+
+        for (int j = 0; j < Np; ++j) {{
+            long long m_off = row_base + (long long)j * K_c;
+            {t_c} dx = Dx_T[m_off];
+            {t_c} dy = Dy_T[m_off];
+            {t_c} dz = Dz_T[m_off];
+            {t_c} mi = Minv_T[m_off];
+
+            long long u_off = (long long)j * K_c + kc;
+            {t_c} Hx = Uc_T[0 * sNK + u_off];
+            {t_c} Hy = Uc_T[1 * sNK + u_off];
+            {t_c} Hz = Uc_T[2 * sNK + u_off];
+            {t_c} Ex = Uc_T[3 * sNK + u_off];
+            {t_c} Ey = Uc_T[4 * sNK + u_off];
+            {t_c} Ez = Uc_T[5 * sNK + u_off];
+
+            a0 += (dy * Ez - dz * Ey) + mi * Rc_T[0 * sNK + u_off];
+            a1 += (dz * Ex - dx * Ez) + mi * Rc_T[1 * sNK + u_off];
+            a2 += (dx * Ey - dy * Ex) + mi * Rc_T[2 * sNK + u_off];
+            a3 += (dz * Hy - dy * Hz) + mi * Rc_T[3 * sNK + u_off];
+            a4 += (dx * Hz - dz * Hx) + mi * Rc_T[4 * sNK + u_off];
+            a5 += (dy * Hx - dx * Hy) + mi * Rc_T[5 * sNK + u_off];
+        }}
+
+        long long out_off = (long long)idx[kc] * Np + i;
+        dU[0 * sU + out_off] = a0;
+        dU[1 * sU + out_off] = a1;
+        dU[2 * sU + out_off] = a2;
+        dU[3 * sU + out_off] = a3;
+        dU[4 * sU + out_off] = a4;
+        dU[5 * sU + out_off] = a5;
+    }}
+    """
+
+    pair = (
+        cp.RawKernel(gather_src, "dgtd_curved_gather_transpose"),
+        cp.RawKernel(vol_lift_src, "dgtd_curved_vol_lift"),
+    )
+    _CUPY_RAW_KERNELS[key] = pair
+    return pair
 
 
 def _get_cupy_kernels(cp):
@@ -57,7 +160,7 @@ def _get_cupy_kernels(cp):
 
     _CUPY_KERNELS['flux'] = cp.ElementwiseKernel(
         'raw T Hx, raw T Hy, raw T Hz, raw T Ex, raw T Ey, raw T Ez, '
-        'int64 vM, int64 vP, bool isB, '
+        'I vM, I vP, bool isB, '
         'T nx, T ny, T nz, T half_Fscale, int32 bc_mode',
         'T fHx, T fHy, T fHz, T fEx, T fEy, T fEz',
         '''
@@ -92,6 +195,48 @@ def _get_cupy_kernels(cp):
         fEz = half_Fscale * ( nxHz - (dEz - ndE * nz));
         ''',
         'dgtd_upwind_flux_fused',
+    )
+
+    _CUPY_KERNELS['flux_affine'] = cp.ElementwiseKernel(
+        'raw T Hx, raw T Hy, raw T Hz, raw T Ex, raw T Ey, raw T Ez, '
+        'I vM, I vP, bool isB, '
+        'raw T nx_f, raw T ny_f, raw T nz_f, raw T hf_f, '
+        'int64 Nfp, int32 bc_mode',
+        'T fHx, T fHy, T fHz, T fEx, T fEy, T fEz',
+        '''
+        long long fid = (long long)i / Nfp;
+        T nx = nx_f[fid], ny = ny_f[fid], nz = nz_f[fid], half_Fscale = hf_f[fid];
+        T HxM = Hx[vM], HyM = Hy[vM], HzM = Hz[vM];
+        T ExM = Ex[vM], EyM = Ey[vM], EzM = Ez[vM];
+        T dHx, dHy, dHz, dEx, dEy, dEz;
+        if (isB) {
+            if (bc_mode == 0) {
+                dHx = HxM; dHy = HyM; dHz = HzM;
+                dEx = ExM; dEy = EyM; dEz = EzM;
+            } else {
+                dHx = (T)0; dHy = (T)0; dHz = (T)0;
+                dEx = (T)2 * ExM; dEy = (T)2 * EyM; dEz = (T)2 * EzM;
+            }
+        } else {
+            dHx = HxM - Hx[vP]; dHy = HyM - Hy[vP]; dHz = HzM - Hz[vP];
+            dEx = ExM - Ex[vP]; dEy = EyM - Ey[vP]; dEz = EzM - Ez[vP];
+        }
+        T ndH = nx * dHx + ny * dHy + nz * dHz;
+        T ndE = nx * dEx + ny * dEy + nz * dEz;
+        T nxEx = ny * dEz - nz * dEy;
+        T nxEy = nz * dEx - nx * dEz;
+        T nxEz = nx * dEy - ny * dEx;
+        T nxHx = ny * dHz - nz * dHy;
+        T nxHy = nz * dHx - nx * dHz;
+        T nxHz = nx * dHy - ny * dHx;
+        fHx = half_Fscale * (-nxEx - (dHx - ndH * nx));
+        fHy = half_Fscale * (-nxEy - (dHy - ndH * ny));
+        fHz = half_Fscale * (-nxEz - (dHz - ndH * nz));
+        fEx = half_Fscale * ( nxHx - (dEx - ndE * nx));
+        fEy = half_Fscale * ( nxHy - (dEy - ndE * ny));
+        fEz = half_Fscale * ( nxHz - (dEz - ndE * nz));
+        ''',
+        'dgtd_upwind_flux_affine_fused',
     )
 
     _CUPY_KERNELS['curl_combine'] = cp.ElementwiseKernel(
@@ -132,6 +277,52 @@ def _get_cupy_kernels(cp):
         dEz = -cHz + lEz;
         ''',
         'dgtd_curl_combine_fused',
+    )
+
+    _CUPY_KERNELS['curl_combine_affine'] = cp.ElementwiseKernel(
+        'raw T dU_rst, '
+        'raw T rx_e, raw T ry_e, raw T rz_e, '
+        'raw T sx_e, raw T sy_e, raw T sz_e, '
+        'raw T tx_e, raw T ty_e, raw T tz_e, '
+        'T lHx, T lHy, T lHz, T lEx, T lEy, T lEz, '
+        'int64 Np, int64 stride_c',
+        'T dHx, T dHy, T dHz, T dEx, T dEy, T dEz',
+        '''
+        long long k = (long long)i / Np;
+        long long n = (long long)i - k * Np;
+        long long base = k * (3 * Np) + n;
+        long long b0 = base;
+        long long b1 = base + Np;
+        long long b2 = base + 2 * Np;
+
+        T rx = rx_e[k], ry = ry_e[k], rz = rz_e[k];
+        T sx = sx_e[k], sy = sy_e[k], sz = sz_e[k];
+        T tx = tx_e[k], ty = ty_e[k], tz = tz_e[k];
+
+        T Hxr = dU_rst[0 * stride_c + b0], Hxs = dU_rst[0 * stride_c + b1], Hxt = dU_rst[0 * stride_c + b2];
+        T Hyr = dU_rst[1 * stride_c + b0], Hys = dU_rst[1 * stride_c + b1], Hyt = dU_rst[1 * stride_c + b2];
+        T Hzr = dU_rst[2 * stride_c + b0], Hzs = dU_rst[2 * stride_c + b1], Hzt = dU_rst[2 * stride_c + b2];
+
+        T Exr = dU_rst[3 * stride_c + b0], Exs = dU_rst[3 * stride_c + b1], Ext = dU_rst[3 * stride_c + b2];
+        T Eyr = dU_rst[4 * stride_c + b0], Eys = dU_rst[4 * stride_c + b1], Eyt = dU_rst[4 * stride_c + b2];
+        T Ezr = dU_rst[5 * stride_c + b0], Ezs = dU_rst[5 * stride_c + b1], Ezt = dU_rst[5 * stride_c + b2];
+
+        T cHx = (ry * Hzr + sy * Hzs + ty * Hzt) - (rz * Hyr + sz * Hys + tz * Hyt);
+        T cHy = (rz * Hxr + sz * Hxs + tz * Hxt) - (rx * Hzr + sx * Hzs + tx * Hzt);
+        T cHz = (rx * Hyr + sx * Hys + tx * Hyt) - (ry * Hxr + sy * Hxs + ty * Hxt);
+
+        T cEx = (ry * Ezr + sy * Ezs + ty * Ezt) - (rz * Eyr + sz * Eys + tz * Eyt);
+        T cEy = (rz * Exr + sz * Exs + tz * Ext) - (rx * Ezr + sx * Ezs + tx * Ezt);
+        T cEz = (rx * Eyr + sx * Eys + tx * Eyt) - (ry * Exr + sy * Exs + ty * Ext);
+
+        dHx =  cEx + lHx;
+        dHy =  cEy + lHy;
+        dHz =  cEz + lHz;
+        dEx = -cHx + lEx;
+        dEy = -cHy + lEy;
+        dEz = -cHz + lEz;
+        ''',
+        'dgtd_curl_combine_affine_fused',
     )
 
     _CUPY_KERNELS['drude_source'] = cp.ElementwiseKernel(
@@ -209,7 +400,7 @@ def _get_cupy_kernels(cp):
 
     _CUPY_KERNELS['curved_jump'] = cp.ElementwiseKernel(
         'raw T Hx, raw T Hy, raw T Hz, raw T Ex, raw T Ey, raw T Ez, '
-        'int64 vM, int64 vP, bool isB, int32 bc_mode',
+        'I vM, I vP, bool isB, int32 bc_mode',
         'T dHx, T dHy, T dHz, T dEx, T dEy, T dEz',
         '''
         T HxM = Hx[vM], HyM = Hy[vM], HzM = Hz[vM];
@@ -299,13 +490,61 @@ class FastDGTDWorkspace:
         self.D_all = dev(np.ascontiguousarray(np.hstack([DrT, DsT, DtT])))  # (Np, 3*Np)
         self.LIFTT = dev(np.ascontiguousarray(np.asarray(op['LIFT']).T))    # (4*Nfp, Np)
 
-        self.rx = dev(op['rx']); self.ry = dev(op['ry']); self.rz = dev(op['rz'])
-        self.sx = dev(op['sx']); self.sy = dev(op['sy']); self.sz = dev(op['sz'])
-        self.tx = dev(op['tx']); self.ty = dev(op['ty']); self.tz = dev(op['tz'])
-        self.nx = dev(op['nx']); self.ny = dev(op['ny']); self.nz = dev(op['nz'])
-        self.half_Fscale = dev(0.5 * np.asarray(op['Fscale']))
-        self.vmapM = xp.asarray(np.asarray(op['vmapM']).ravel(), dtype=xp.int64)
-        self.vmapP = xp.asarray(np.asarray(op['vmapP']).ravel(), dtype=xp.int64)
+        # Compact int32 connectivity whenever K * Np fits in signed 32-bit int
+        # (cuts face-map memory traffic in half on GPU)
+        idx_dtype = xp.int32 if (self.K * self.Np < (1 << 31) - 1) else xp.int64
+        self.idx_dtype = idx_dtype
+
+        # Detect whether all non-curved elements have element-constant metrics
+        # (rx..tz) and face-constant normals/Fscale (true for every affine tet),
+        # shrinking straight-path geometry traffic by 10-20x.
+        straight_mask = np.ones(self.K, dtype=bool)
+        if curved_ops is not None and len(curved_ops['curved_idx']) > 0:
+            straight_mask[np.asarray(curved_ops['curved_idx'], dtype=np.int64)] = False
+
+        def _is_elem_const(arr):
+            if not straight_mask.any():
+                return True
+            sub = np.asarray(arr)[straight_mask]
+            scale = max(1.0, float(np.max(np.abs(sub))))
+            return float(np.max(np.abs(sub - sub[:, :1]))) <= 1e-11 * scale
+
+        def _is_face_const(arr):
+            if not straight_mask.any():
+                return True
+            sub = np.asarray(arr)[straight_mask].reshape(-1, 4, self.Nfp)
+            scale = max(1.0, float(np.max(np.abs(sub))))
+            return float(np.max(np.abs(sub - sub[:, :, :1]))) <= 1e-11 * scale
+
+        self.affine_geom = (
+            all(_is_elem_const(op[k]) for k in ('rx', 'ry', 'rz', 'sx', 'sy', 'sz', 'tx', 'ty', 'tz'))
+            and all(_is_face_const(op[k]) for k in ('nx', 'ny', 'nz', 'Fscale'))
+        )
+        if self.affine_geom:
+            self.rx = dev(np.ascontiguousarray(np.asarray(op['rx'])[:, 0]))
+            self.ry = dev(np.ascontiguousarray(np.asarray(op['ry'])[:, 0]))
+            self.rz = dev(np.ascontiguousarray(np.asarray(op['rz'])[:, 0]))
+            self.sx = dev(np.ascontiguousarray(np.asarray(op['sx'])[:, 0]))
+            self.sy = dev(np.ascontiguousarray(np.asarray(op['sy'])[:, 0]))
+            self.sz = dev(np.ascontiguousarray(np.asarray(op['sz'])[:, 0]))
+            self.tx = dev(np.ascontiguousarray(np.asarray(op['tx'])[:, 0]))
+            self.ty = dev(np.ascontiguousarray(np.asarray(op['ty'])[:, 0]))
+            self.tz = dev(np.ascontiguousarray(np.asarray(op['tz'])[:, 0]))
+            self.nx = dev(np.ascontiguousarray(np.asarray(op['nx']).reshape(self.K, 4, self.Nfp)[:, :, 0]))
+            self.ny = dev(np.ascontiguousarray(np.asarray(op['ny']).reshape(self.K, 4, self.Nfp)[:, :, 0]))
+            self.nz = dev(np.ascontiguousarray(np.asarray(op['nz']).reshape(self.K, 4, self.Nfp)[:, :, 0]))
+            self.half_Fscale = dev(np.ascontiguousarray(
+                0.5 * np.asarray(op['Fscale']).reshape(self.K, 4, self.Nfp)[:, :, 0]
+            ))
+        else:
+            self.rx = dev(op['rx']); self.ry = dev(op['ry']); self.rz = dev(op['rz'])
+            self.sx = dev(op['sx']); self.sy = dev(op['sy']); self.sz = dev(op['sz'])
+            self.tx = dev(op['tx']); self.ty = dev(op['ty']); self.tz = dev(op['tz'])
+            self.nx = dev(op['nx']); self.ny = dev(op['ny']); self.nz = dev(op['nz'])
+            self.half_Fscale = dev(0.5 * np.asarray(op['Fscale']))
+
+        self.vmapM = xp.asarray(np.asarray(op['vmapM']).ravel(), dtype=idx_dtype)
+        self.vmapP = xp.asarray(np.asarray(op['vmapP']).ravel(), dtype=idx_dtype)
         self.mapB  = xp.asarray(np.asarray(op['mapB']).reshape(self.K, 4 * self.Nfp), dtype=xp.bool_)
 
         # Drude + source parameters (contiguous on [0 : K_metal])
@@ -362,7 +601,7 @@ class FastDGTDWorkspace:
         self.lift_buf = xp.empty((6, self.K, self.Np), dtype=dtype)
 
         # Optional order-2 isoparametric curved-element operators (only on
-        # curved boundary elements, ~5-10% of the mesh)
+        # curved boundary elements, ~5-14% of the mesh)
         self.curved = None
         if curved_ops is not None and len(curved_ops['curved_idx']) > 0:
             c_idx_np = np.asarray(curved_ops['curved_idx'], dtype=np.int64)
@@ -371,26 +610,43 @@ class FastDGTDWorkspace:
             vM_full = np.asarray(op['vmapM']).reshape(self.K, 4 * self.Nfp)
             vP_full = np.asarray(op['vmapP']).reshape(self.K, 4 * self.Nfp)
             mB_full = np.asarray(op['mapB']).reshape(self.K, 4 * self.Nfp)
-            self.curved = dict(
-                idx=xp.asarray(c_idx_np, dtype=xp.int64),
+
+            cv = dict(
+                idx=xp.asarray(c_idx_np, dtype=idx_dtype),
                 K_c=K_c,
                 Nqf=Nqf,
-                Dx=dev(np.ascontiguousarray(curved_ops['Dx'])),
-                Dy=dev(np.ascontiguousarray(curved_ops['Dy'])),
-                Dz=dev(np.ascontiguousarray(curved_ops['Dz'])),
                 P_face_T=dev(np.ascontiguousarray(curved_ops['P_face'].T)),
-                LIFT_q=dev(np.ascontiguousarray(curved_ops['LIFT_q'])),
+                Lq_all=dev(np.ascontiguousarray(curved_ops['Lq_all'])),
                 nx_q=dev(np.ascontiguousarray(curved_ops['nx_q'])),
                 ny_q=dev(np.ascontiguousarray(curved_ops['ny_q'])),
                 nz_q=dev(np.ascontiguousarray(curved_ops['nz_q'])),
                 wsJ_q=dev(np.ascontiguousarray(curved_ops['wsJ_q'])),
-                vmapM_c=xp.asarray(np.ascontiguousarray(vM_full[c_idx_np]), dtype=xp.int64),
-                vmapP_c=xp.asarray(np.ascontiguousarray(vP_full[c_idx_np]), dtype=xp.int64),
+                vmapM_c=xp.asarray(np.ascontiguousarray(vM_full[c_idx_np]), dtype=idx_dtype),
+                vmapP_c=xp.asarray(np.ascontiguousarray(vP_full[c_idx_np]), dtype=idx_dtype),
                 mapB_c=xp.asarray(np.ascontiguousarray(mB_full[c_idx_np]), dtype=xp.bool_),
                 dUn_c=xp.empty((6, K_c, 4 * self.Nfp), dtype=dtype),
                 dUq_c=xp.empty((6, K_c, 4 * Nqf), dtype=dtype),
                 fq_c=xp.empty((6, K_c, 4 * Nqf), dtype=dtype),
+                rlift_c=xp.empty((6, K_c, self.Np), dtype=dtype),
             )
+            if self.is_cupy:
+                # Store (Np, Np, K_c) so warps across K_c read stride-1 coalesced
+                # memory in the fused curved_vol_lift CUDA RawKernel.
+                cv['Dx_T']   = dev(np.ascontiguousarray(curved_ops['Dx'].transpose(1, 2, 0)))
+                cv['Dy_T']   = dev(np.ascontiguousarray(curved_ops['Dy'].transpose(1, 2, 0)))
+                cv['Dz_T']   = dev(np.ascontiguousarray(curved_ops['Dz'].transpose(1, 2, 0)))
+                cv['Minv_T'] = dev(np.ascontiguousarray(curved_ops['Minv'].transpose(1, 2, 0)))
+                cv['Uc_T']   = xp.empty((6, self.Np, K_c), dtype=dtype)
+                cv['Rc_T']   = xp.empty((6, self.Np, K_c), dtype=dtype)
+                g_kern, v_kern = _get_cupy_curved_raw_kernels(xp, dtype, idx_dtype)
+                cv['gather_kern'] = g_kern
+                cv['vol_lift_kern'] = v_kern
+            else:
+                cv['Dx']   = dev(np.ascontiguousarray(curved_ops['Dx']))
+                cv['Dy']   = dev(np.ascontiguousarray(curved_ops['Dy']))
+                cv['Dz']   = dev(np.ascontiguousarray(curved_ops['Dz']))
+                cv['Minv'] = dev(np.ascontiguousarray(curved_ops['Minv']))
+            self.curved = cv
 
     def compute_rhs(self, t_sim):
         """Evaluate full semidiscrete RHS into preallocated self.dU, self.dJ, self.dP."""
@@ -404,16 +660,30 @@ class FastDGTDWorkspace:
 
         # 2. Upwind numerical flux + outer BC (Silver-Müller or PEC)
         if self.is_cupy:
-            self.kernels['flux'](
-                self.U[0].ravel(), self.U[1].ravel(), self.U[2].ravel(),
-                self.U[3].ravel(), self.U[4].ravel(), self.U[5].ravel(),
-                self.vmapM.reshape(K, 4 * Nfp),
-                self.vmapP.reshape(K, 4 * Nfp),
-                self.mapB,
-                self.nx, self.ny, self.nz, self.half_Fscale, self.bc_mode,
-                self.flux_buf[0], self.flux_buf[1], self.flux_buf[2],
-                self.flux_buf[3], self.flux_buf[4], self.flux_buf[5],
-            )
+            if self.affine_geom:
+                self.kernels['flux_affine'](
+                    self.U[0].ravel(), self.U[1].ravel(), self.U[2].ravel(),
+                    self.U[3].ravel(), self.U[4].ravel(), self.U[5].ravel(),
+                    self.vmapM.reshape(K, 4 * Nfp),
+                    self.vmapP.reshape(K, 4 * Nfp),
+                    self.mapB,
+                    self.nx.ravel(), self.ny.ravel(), self.nz.ravel(),
+                    self.half_Fscale.ravel(),
+                    np.int64(Nfp), self.bc_mode,
+                    self.flux_buf[0], self.flux_buf[1], self.flux_buf[2],
+                    self.flux_buf[3], self.flux_buf[4], self.flux_buf[5],
+                )
+            else:
+                self.kernels['flux'](
+                    self.U[0].ravel(), self.U[1].ravel(), self.U[2].ravel(),
+                    self.U[3].ravel(), self.U[4].ravel(), self.U[5].ravel(),
+                    self.vmapM.reshape(K, 4 * Nfp),
+                    self.vmapP.reshape(K, 4 * Nfp),
+                    self.mapB,
+                    self.nx, self.ny, self.nz, self.half_Fscale, self.bc_mode,
+                    self.flux_buf[0], self.flux_buf[1], self.flux_buf[2],
+                    self.flux_buf[3], self.flux_buf[4], self.flux_buf[5],
+                )
         else:
             self._flux_numpy()
 
@@ -424,17 +694,30 @@ class FastDGTDWorkspace:
         # 4. Combine physical curls + lifted surface fluxes -> self.dU
         if self.is_cupy:
             stride_c = np.int64(K * 3 * Np)
-            self.kernels['curl_combine'](
-                self.dU_rst.ravel(),
-                self.rx, self.ry, self.rz,
-                self.sx, self.sy, self.sz,
-                self.tx, self.ty, self.tz,
-                self.lift_buf[0], self.lift_buf[1], self.lift_buf[2],
-                self.lift_buf[3], self.lift_buf[4], self.lift_buf[5],
-                np.int64(Np), stride_c,
-                self.dU[0], self.dU[1], self.dU[2],
-                self.dU[3], self.dU[4], self.dU[5],
-            )
+            if self.affine_geom:
+                self.kernels['curl_combine_affine'](
+                    self.dU_rst.ravel(),
+                    self.rx, self.ry, self.rz,
+                    self.sx, self.sy, self.sz,
+                    self.tx, self.ty, self.tz,
+                    self.lift_buf[0], self.lift_buf[1], self.lift_buf[2],
+                    self.lift_buf[3], self.lift_buf[4], self.lift_buf[5],
+                    np.int64(Np), stride_c,
+                    self.dU[0], self.dU[1], self.dU[2],
+                    self.dU[3], self.dU[4], self.dU[5],
+                )
+            else:
+                self.kernels['curl_combine'](
+                    self.dU_rst.ravel(),
+                    self.rx, self.ry, self.rz,
+                    self.sx, self.sy, self.sz,
+                    self.tx, self.ty, self.tz,
+                    self.lift_buf[0], self.lift_buf[1], self.lift_buf[2],
+                    self.lift_buf[3], self.lift_buf[4], self.lift_buf[5],
+                    np.int64(Np), stride_c,
+                    self.dU[0], self.dU[1], self.dU[2],
+                    self.dU[3], self.dU[4], self.dU[5],
+                )
         else:
             self._curl_combine_numpy()
 
@@ -506,24 +789,23 @@ class FastDGTDWorkspace:
 
     def _curved_rhs_overwrite(self):
         """
-        Exact quadrature-based curl + face-quadrature upwind lift for the
-        curved order-2 isoparametric boundary elements (self.curved).
+        Exact quadrature-based curl + factored face-quadrature upwind lift for
+        the curved order-2 isoparametric boundary elements (self.curved).
+
+        On GPU, runs completely allocation-free using two big cuBLAS GEMMs for
+        the shared face tables (P_face_T, Lq_all) and two coalesced CUDA
+        RawKernels (gather/transpose + fused volume-curl & Minv-lift scatter).
         """
         xp = self.xp
         cv = self.curved
         idx = cv['idx']
         K_c, Np, Nfp, Nqf = cv['K_c'], self.Np, self.Nfp, cv['Nqf']
 
-        # Gather curved element states: (K_c, Np, 6) for 3 strided batched GEMMs
-        U_c = xp.ascontiguousarray(self.U[:, idx, :].transpose(1, 2, 0))
-        Ux = xp.matmul(cv['Dx'], U_c)                   # (K_c, Np, 6)
-        Uy = xp.matmul(cv['Dy'], U_c)
-        Uz = xp.matmul(cv['Dz'], U_c)
-
         # Face-node jumps -> interpolate to 4*Nqf face quadrature points
         dUn = cv['dUn_c']
         dUq = cv['dUq_c']
         fq  = cv['fq_c']
+        rlift = cv['rlift_c']
         if self.is_cupy:
             self.kernels['curved_jump'](
                 self.U[0].ravel(), self.U[1].ravel(), self.U[2].ravel(),
@@ -538,7 +820,28 @@ class FastDGTDWorkspace:
                 cv['nx_q'], cv['ny_q'], cv['nz_q'], cv['wsJ_q'],
                 fq[0], fq[1], fq[2], fq[3], fq[4], fq[5],
             )
+            xp.matmul(fq.reshape(6 * K_c, 4 * Nqf), cv['Lq_all'],
+                      out=rlift.reshape(6 * K_c, Np))
+
+            block = (128, 1)
+            grid = ((K_c + 127) // 128, Np)
+            cv['gather_kern'](
+                grid, block,
+                (self.U, rlift, idx, cv['Uc_T'], cv['Rc_T'],
+                 np.int64(self.K), np.int64(K_c), np.int32(Np)),
+            )
+            cv['vol_lift_kern'](
+                grid, block,
+                (cv['Dx_T'], cv['Dy_T'], cv['Dz_T'], cv['Minv_T'],
+                 cv['Uc_T'], cv['Rc_T'], idx, self.dU,
+                 np.int64(self.K), np.int64(K_c), np.int32(Np)),
+            )
         else:
+            U_c = np.ascontiguousarray(self.U[:, idx, :].transpose(1, 2, 0))
+            Ux = np.matmul(cv['Dx'], U_c)                   # (K_c, Np, 6)
+            Uy = np.matmul(cv['Dy'], U_c)
+            Uz = np.matmul(cv['Dz'], U_c)
+
             vM, vP, mB = cv['vmapM_c'], cv['vmapP_c'], cv['mapB_c']
             for c in range(6):
                 uf = self.U[c].reshape(-1)
@@ -570,16 +873,17 @@ class FastDGTDWorkspace:
             fq[4] = wsJ * ( nxHy - (dEy - ndE * ny))
             fq[5] = wsJ * ( nxHz - (dEz - ndE * nz))
 
-        # Lift all 6 components in ONE strided batched GEMM: (K_c, Np, 4*Nqf) @ (K_c, 4*Nqf, 6)
-        fq_t = xp.ascontiguousarray(fq.transpose(1, 2, 0))
-        lift_c = xp.matmul(cv['LIFT_q'], fq_t)          # (K_c, Np, 6)
+            np.matmul(fq.reshape(6 * K_c, 4 * Nqf), cv['Lq_all'],
+                      out=rlift.reshape(6 * K_c, Np))
+            rlift_t = np.ascontiguousarray(rlift.transpose(1, 2, 0))
+            lift_c = np.matmul(cv['Minv'], rlift_t)         # (K_c, Np, 6)
 
-        self.dU[0, idx, :] =  (Uy[:, :, 5] - Uz[:, :, 4]) + lift_c[:, :, 0]
-        self.dU[1, idx, :] =  (Uz[:, :, 3] - Ux[:, :, 5]) + lift_c[:, :, 1]
-        self.dU[2, idx, :] =  (Ux[:, :, 4] - Uy[:, :, 3]) + lift_c[:, :, 2]
-        self.dU[3, idx, :] = -(Uy[:, :, 2] - Uz[:, :, 1]) + lift_c[:, :, 3]
-        self.dU[4, idx, :] = -(Uz[:, :, 0] - Ux[:, :, 2]) + lift_c[:, :, 4]
-        self.dU[5, idx, :] = -(Ux[:, :, 1] - Uy[:, :, 0]) + lift_c[:, :, 5]
+            self.dU[0, idx, :] =  (Uy[:, :, 5] - Uz[:, :, 4]) + lift_c[:, :, 0]
+            self.dU[1, idx, :] =  (Uz[:, :, 3] - Ux[:, :, 5]) + lift_c[:, :, 1]
+            self.dU[2, idx, :] =  (Ux[:, :, 4] - Uy[:, :, 3]) + lift_c[:, :, 2]
+            self.dU[3, idx, :] = -(Uy[:, :, 2] - Uz[:, :, 1]) + lift_c[:, :, 3]
+            self.dU[4, idx, :] = -(Uz[:, :, 0] - Ux[:, :, 2]) + lift_c[:, :, 4]
+            self.dU[5, idx, :] = -(Ux[:, :, 1] - Uy[:, :, 0]) + lift_c[:, :, 5]
 
     # ------------------------------------------------------------ NumPy fallback
     def _flux_numpy(self):
@@ -599,7 +903,13 @@ class FastDGTDWorkspace:
             dU[3:6, mapB] = 2.0 * UM[3:6, mapB]
 
         dHx, dHy, dHz, dEx, dEy, dEz = dU
-        nx, ny, nz, hf = self.nx, self.ny, self.nz, self.half_Fscale
+        if self.affine_geom:
+            nx = np.repeat(self.nx, Nfp, axis=1)
+            ny = np.repeat(self.ny, Nfp, axis=1)
+            nz = np.repeat(self.nz, Nfp, axis=1)
+            hf = np.repeat(self.half_Fscale, Nfp, axis=1)
+        else:
+            nx, ny, nz, hf = self.nx, self.ny, self.nz, self.half_Fscale
         ndH = nx * dHx + ny * dHy + nz * dHz
         ndE = nx * dEx + ny * dEy + nz * dEz
         nxEx = ny * dEz - nz * dEy
@@ -620,9 +930,14 @@ class FastDGTDWorkspace:
         dr = self.dU_rst[:, :, 0:Np]
         ds = self.dU_rst[:, :, Np:2 * Np]
         dt = self.dU_rst[:, :, 2 * Np:3 * Np]
-        rx, ry, rz = self.rx, self.ry, self.rz
-        sx, sy, sz = self.sx, self.sy, self.sz
-        tx, ty, tz = self.tx, self.ty, self.tz
+        if self.affine_geom:
+            rx, ry, rz = self.rx[:, None], self.ry[:, None], self.rz[:, None]
+            sx, sy, sz = self.sx[:, None], self.sy[:, None], self.sz[:, None]
+            tx, ty, tz = self.tx[:, None], self.ty[:, None], self.tz[:, None]
+        else:
+            rx, ry, rz = self.rx, self.ry, self.rz
+            sx, sy, sz = self.sx, self.sy, self.sz
+            tx, ty, tz = self.tx, self.ty, self.tz
 
         cHx = (ry * dr[2] + sy * ds[2] + ty * dt[2]) - (rz * dr[1] + sz * ds[1] + tz * dt[1])
         cHy = (rz * dr[0] + sz * ds[0] + tz * dt[0]) - (rx * dr[2] + sx * ds[2] + tx * dt[2])

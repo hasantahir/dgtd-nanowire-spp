@@ -179,3 +179,65 @@ def test_curved_point_sampler_exact_inside_bulged_tet10():
                            EToV10=EToV10, is_curved=is_c)
     assert sampler.n_missing == 0
     np.testing.assert_allclose(sampler(u), f_ref(r_test, s_test, t_test), atol=1e-11)
+
+
+def test_transposed_curved_raw_kernel_layout_matches_workspace():
+    """
+    Verify line-for-line that the transposed (Np, Np, K_c) matrix layout and
+    fused volume-curl + Minv-lift arithmetic used by dgtd_curved_vol_lift on
+    GPU reproduces FastDGTDWorkspace.dU to machine precision (<1e-13).
+    """
+    VX, EToV10 = _two_tet_curved_mesh(bulge_amp=1.2)
+    N = 3
+    ref = build_reference_full(N)
+    Np, Nfp = ref['Np'], ref['Nfp']
+    Dr, Ds, Dt, LIFT = ref['Dr'], ref['Ds'], ref['Dt'], ref['LIFT']
+    x, y, z = build_nodes_tet10(VX, EToV10, ref)
+    rx, ry, rz, sx, sy, sz, tx, ty, tz, _ = geometric_factors(x, y, z, Dr, Ds, Dt)
+    nx, ny, nz, _, Fs, _ = normals_surface(x, y, z, Dr, Ds, Dt, ref['fmask'], Nfp)
+    vM, vP, _, _ = build_face_connectivity(EToV10[:, :4], x, y, z, ref['fmask'], Nfp)
+    mapB = (vM == vP)
+    op = dict(Dr=Dr, Ds=Ds, Dt=Dt, LIFT=LIFT,
+              rx=rx, ry=ry, rz=rz, sx=sx, sy=sy, sz=sz, tx=tx, ty=ty, tz=tz,
+              nx=nx, ny=ny, nz=nz, Fscale=Fs, vmapM=vM, vmapP=vP, mapB=mapB,
+              K=2, Np=Np, Nfp=Nfp)
+
+    c_ops = build_curved_operators(VX, EToV10, np.array([0, 1]), ref)
+    ws = FastDGTDWorkspace(op, K_metal=0, K_phys=2, wp2=0.0, gamma=0.0,
+                           bc="silver-muller", absorber="sponge",
+                           curved_ops=c_ops, xp=np)
+    assert ws.idx_dtype == np.int32
+    assert ws.affine_geom
+
+    rng = np.random.default_rng(123)
+    ws.U[:] = rng.standard_normal(ws.U.shape)
+    ws.compute_rhs(0.0)
+
+    # Mirror the exact GPU RawKernel gather/transpose + vol_lift indexing
+    idx = c_ops['curved_idx']
+    K_c = len(idx)
+    Dx_T = np.ascontiguousarray(c_ops['Dx'].transpose(1, 2, 0))
+    Dy_T = np.ascontiguousarray(c_ops['Dy'].transpose(1, 2, 0))
+    Dz_T = np.ascontiguousarray(c_ops['Dz'].transpose(1, 2, 0))
+    Minv_T = np.ascontiguousarray(c_ops['Minv'].transpose(1, 2, 0))
+    Uc_T = np.ascontiguousarray(ws.U[:, idx, :].transpose(0, 2, 1))       # (6, Np, K_c)
+    Rc_T = np.ascontiguousarray(ws.curved['rlift_c'].transpose(0, 2, 1))  # (6, Np, K_c)
+
+    dU_sim = np.zeros_like(ws.dU)
+    for kc in range(K_c):
+        e = int(idx[kc])
+        for i in range(Np):
+            a = np.zeros(6)
+            for j in range(Np):
+                dx, dy, dz, mi = Dx_T[i, j, kc], Dy_T[i, j, kc], Dz_T[i, j, kc], Minv_T[i, j, kc]
+                Hx, Hy, Hz, Ex, Ey, Ez = Uc_T[:, j, kc]
+                a[0] += (dy * Ez - dz * Ey) + mi * Rc_T[0, j, kc]
+                a[1] += (dz * Ex - dx * Ez) + mi * Rc_T[1, j, kc]
+                a[2] += (dx * Ey - dy * Ex) + mi * Rc_T[2, j, kc]
+                a[3] += (dz * Hy - dy * Hz) + mi * Rc_T[3, j, kc]
+                a[4] += (dx * Hz - dz * Hx) + mi * Rc_T[4, j, kc]
+                a[5] += (dy * Hx - dx * Hy) + mi * Rc_T[5, j, kc]
+            dU_sim[:, e, i] = a
+
+    np.testing.assert_allclose(dU_sim, ws.dU, rtol=1e-13, atol=1e-13)
+

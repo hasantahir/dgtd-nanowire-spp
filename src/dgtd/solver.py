@@ -537,6 +537,25 @@ def main(mesh_path, total_fs, outdir, snap_every_fs, cfl, clip_pct,
         json.dump(info, fh, indent=1)
 
     snap_every = max(1, int(snap_every_fs * c_phys / dt)) if plane_s is not None else 0
+    PROBE_BUF = 512
+    if GPU:
+        Ez_line_buf = xp.empty((PROBE_BUF, NZ), dtype=xp.float32)
+        Ew_line_buf = xp.empty((PROBE_BUF, NX_WIRE), dtype=xp.float32)
+        Ez_nf_buf   = xp.empty(PROBE_BUF, dtype=xp.float32)
+        buf_start = 0
+        buf_count = 0
+
+        def _flush_probes():
+            nonlocal buf_start, buf_count
+            if buf_count == 0:
+                return
+            sl = slice(buf_start, buf_start + buf_count)
+            Ez_line[sl] = to_cpu(Ez_line_buf[:buf_count])
+            Ew_line[sl] = to_cpu(Ew_line_buf[:buf_count])
+            Ez_nf[sl]   = to_cpu(Ez_nf_buf[:buf_count])
+            buf_start += buf_count
+            buf_count = 0
+
     nfill = 0
     t_start = time.time()
     t0 = None                                       # started after step 0 (excludes CUDA JIT warmup)
@@ -551,9 +570,17 @@ def main(mesh_path, total_fs, outdir, snap_every_fs, cfl, clip_pct,
             ir = step // REC_EVERY
             nfill = ir + 1
             tarr[ir] = tnew
-            Ez_line[ir] = to_cpu(traj_s(ws.U[5])).astype(np.float32)
-            Ew_line[ir] = to_cpu(wire_s.magnitude(ws.U[3], ws.U[4], ws.U[5])).astype(np.float32)
-            Ez_nf[ir]   = float(to_cpu(nf_s(ws.U[5]))[0])
+            if GPU:
+                Ez_line_buf[buf_count] = traj_s(ws.U[5])
+                Ew_line_buf[buf_count] = wire_s.magnitude(ws.U[3], ws.U[4], ws.U[5])
+                Ez_nf_buf[buf_count]   = nf_s(ws.U[5])[0]
+                buf_count += 1
+                if buf_count == PROBE_BUF:
+                    _flush_probes()
+            else:
+                Ez_line[ir] = traj_s(ws.U[5]).astype(np.float32)
+                Ew_line[ir] = wire_s.magnitude(ws.U[3], ws.U[4], ws.U[5]).astype(np.float32)
+                Ez_nf[ir]   = float(nf_s(ws.U[5])[0])
 
         do_snap = bool(snap_every and step % snap_every == 0)
         do_log = do_snap or (not snap_every and step % max(1, nsteps // 20) == 0)
@@ -578,6 +605,9 @@ def main(mesh_path, total_fs, outdir, snap_every_fs, cfl, clip_pct,
             if GPU:
                 xp.cuda.Stream.null.synchronize()
             t0 = time.time()
+
+    if GPU:
+        _flush_probes()
 
     np.savez_compressed(os.path.join(outdir, "eels_line.npz"),
                         t=tarr[:nfill], z=z_line, Ez=Ez_line[:nfill],

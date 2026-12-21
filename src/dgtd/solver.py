@@ -540,7 +540,7 @@ def main(mesh_path, total_fs, outdir, snap_every_fs, cfl, clip_pct,
     PROBE_BUF = 512
     if GPU:
         Ez_line_buf = xp.empty((PROBE_BUF, NZ), dtype=xp.float32)
-        Ew_line_buf = xp.empty((PROBE_BUF, NX_WIRE), dtype=xp.float32)
+        Ew_line_buf = xp.empty((PROBE_BUF, NXW), dtype=xp.float32)
         Ez_nf_buf   = xp.empty(PROBE_BUF, dtype=xp.float32)
         buf_start = 0
         buf_count = 0

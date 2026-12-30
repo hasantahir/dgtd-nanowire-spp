@@ -172,3 +172,13 @@ def test_standing_wave_and_spatial_dispersion_and_scan_pipeline(tmp_path):
     assert np.all(np.isfinite(eta_lo)) and not np.allclose(eta_lo, eta_hi)
     k_norm, disp = spatial_dispersion(x0_half, np.ones((len(x0_half), 10)))
     assert k_norm[0] == 0.0 and disp.shape[1] == 10
+
+    # Verify spatial_dispersion maps |cos(k_j (x + L/2))|^2 -> physical k = k_j (not 2 k_j)
+    x_fine = np.linspace(0.0, 600.0, 61)
+    k_target = 6 * np.pi / L_nm
+    G_sw = (np.cos(k_target * (x_fine + 0.5 * L_nm)) ** 2)[:, None]
+    kn, sp = spatial_dispersion(x_fine, G_sw, wp_eV=WP_AG_EV)
+    kp = WP_AG_EV / HBAR_C_EV_NM
+    non_dc = kn > 0.1
+    k_peak = kn[non_dc][int(np.argmax(sp[non_dc, 0]))]
+    np.testing.assert_allclose(k_peak, k_target / kp, rtol=0.05)

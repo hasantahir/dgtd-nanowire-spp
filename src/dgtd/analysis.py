@@ -273,6 +273,12 @@ def spatial_dispersion(x0_nm, Gamma_map, wp_eV=WP_AG_EV, pad_factor=8):
     Compute spatial Fourier transform |Gamma_EELS(k, w)| along the wire axis
     (Paper Fig. 3(h)). Automatically unfolds half-wire scans [0, L/2].
 
+    Because EELS intensity maps the standing-wave intensity
+    |cos(k_j x0)|^2 = (1 + cos(2 k_j x0)) / 2, its spatial FT peaks at
+    q = 2 k_j. We therefore report the physical SPP wavevector k = q / 2 so
+    the discrete Fabry-Perot modes align 1:1 with the analytical cylinder
+    dispersion omega(k).
+
     Returns (k_norm, disp_map) where k_norm = k / k_p >= 0 and disp_map has
     shape (nk, nE).
     """
@@ -281,7 +287,7 @@ def spatial_dispersion(x0_nm, Gamma_map, wp_eV=WP_AG_EV, pad_factor=8):
     nx = len(x_full)
     nfft = max(nx * pad_factor, 512)
     spec_k = np.abs(np.fft.rfft(G_full, n=nfft, axis=0)) * dx
-    k_nm = 2.0 * np.pi * np.fft.rfftfreq(nfft, d=dx)
+    k_nm = np.pi * np.fft.rfftfreq(nfft, d=dx)          # k = q / 2 = (2*pi*f) / 2
     kp = wp_eV / HBAR_C_EV_NM
     return k_nm / kp, spec_k
 
@@ -327,83 +333,110 @@ def analyse_scan(scan_dir, emin=0.05, emax=7.5, ne=800, taper_frac=0.12,
 
     run_dirs = sorted(d for d in glob.glob(os.path.join(scan_dir, "x0_*"))
                       if os.path.isdir(d) and os.path.exists(os.path.join(d, "eels_line.npz")))
-    if not run_dirs:
-        raise FileNotFoundError(f"no x0_* trajectory directories with eels_line.npz in {scan_dir}")
+    summary_path = os.path.join(scan_dir, "scan_summary.npz")
 
-    E_eV = np.linspace(emin, emax, ne)
-    x0_list = []
-    gamma_list = []
-    e_at_e_list = []
-    t_e_ref = None
     nf_list = []
     t_nf_ref = None
-    meta = {}
+    if run_dirs:
+        E_eV = np.linspace(emin, emax, ne)
+        x0_list = []
+        gamma_list = []
+        e_at_e_list = []
+        t_e_ref = None
+        meta = {}
 
-    for rd in run_dirs:
-        info_p = os.path.join(rd, "run_info.json")
-        if os.path.exists(info_p):
-            with open(info_p) as fh:
-                meta = json.load(fh)
-        d = np.load(os.path.join(rd, "eels_line.npz"))
-        t, Ez = trim_recorded(d['t'], d['Ez'])
-        z = d['z']
-        v = float(d['v'])
-        x0 = float(d['x0'])
-        t_c = float(d['t_center']) if 't_center' in d.files else 0.0
+        for rd in run_dirs:
+            info_p = os.path.join(rd, "run_info.json")
+            if os.path.exists(info_p):
+                with open(info_p) as fh:
+                    meta = json.load(fh)
+            d = np.load(os.path.join(rd, "eels_line.npz"))
+            t, Ez = trim_recorded(d['t'], d['Ez'])
+            z = d['z']
+            v = float(d['v'])
+            x0 = float(d['x0'])
+            t_c = float(d['t_center']) if 't_center' in d.files else 0.0
 
-        # Restrict z integral to physical domain if known
-        ext = meta.get("half_extent_nm")
-        pml = meta.get("pml_nm", 300.0)
-        z_phys = (ext[2] - pml) if ext else None
+            # Restrict z integral to physical domain if known
+            ext = meta.get("half_extent_nm")
+            pml = meta.get("pml_nm", 300.0)
+            z_phys = (ext[2] - pml) if ext else None
 
-        gamma, _ = eels_from_trajectory(t, z, Ez, v, t_c, E_eV,
-                                        taper_frac=taper_frac, z_max_nm=z_phys)
-        t_fs, Ez_e, _ = field_at_electron(t, z, Ez, v, t_c)
+            gamma, _ = eels_from_trajectory(t, z, Ez, v, t_c, E_eV,
+                                            taper_frac=taper_frac, z_max_nm=z_phys)
+            t_fs, Ez_e, _ = field_at_electron(t, z, Ez, v, t_c)
 
-        x0_list.append(x0)
-        gamma_list.append(gamma)
-        if t_e_ref is None:
-            t_e_ref = t_fs
-        e_at_e_list.append(np.interp(t_e_ref, t_fs, Ez_e))
+            x0_list.append(x0)
+            gamma_list.append(gamma)
+            if t_e_ref is None:
+                t_e_ref = t_fs
+            e_at_e_list.append(np.interp(t_e_ref, t_fs, Ez_e))
 
-        nf_path = os.path.join(rd, "nearfield_probe.npz")
-        if os.path.exists(nf_path):
-            nd = np.load(nf_path)
-            tn, En = trim_recorded(nd['t'], nd['Ez'])
-            tn_fs = (tn - float(nd['t_center'])) / C_NM_PER_FS
-            if t_nf_ref is None:
-                t_nf_ref = tn_fs
-            nf_list.append(np.interp(t_nf_ref, tn_fs, np.abs(En) * E_UNIT_V_PER_NM))
+            nf_path = os.path.join(rd, "nearfield_probe.npz")
+            if os.path.exists(nf_path):
+                nd = np.load(nf_path)
+                tn, En = trim_recorded(nd['t'], nd['Ez'])
+                tn_fs = (tn - float(nd['t_center'])) / C_NM_PER_FS
+                if t_nf_ref is None:
+                    t_nf_ref = tn_fs
+                nf_list.append(np.interp(t_nf_ref, tn_fs, np.abs(En) * E_UNIT_V_PER_NM))
 
-    x0_arr = np.array(x0_list)
-    order = np.argsort(x0_arr)
-    x0_arr = x0_arr[order]
-    G_half = np.array(gamma_list)[order]                # (nx_half, ne)
-    Ee_half = np.array(e_at_e_list)[order]              # (nx_half, nt)
+        x0_arr = np.array(x0_list)
+        order = np.argsort(x0_arr)
+        x0_arr = x0_arr[order]
+        G_half = np.array(gamma_list)[order]                # (nx_half, ne)
+        Ee_half = np.array(e_at_e_list)[order]              # (nx_half, nt)
 
-    L_nm = float(meta.get("L", 1200.0))
-    R_nm = float(meta.get("R", 15.0))
-    v_el = float(meta.get("v", 0.4))
+        L_nm = float(meta.get("L", 1200.0))
+        R_nm = float(meta.get("R", 15.0))
+        v_el = float(meta.get("v", 0.4))
 
-    x_full, G_full = unfold_symmetric_scan(x0_arr, G_half, axis=0)
-    w_norm = E_eV / WP_AG_EV
+        x_full, G_full = unfold_symmetric_scan(x0_arr, G_half, axis=0)
+        w_norm = E_eV / WP_AG_EV
 
-    # ---- Save consolidated scan data
-    np.savez_compressed(
-        os.path.join(scan_dir, "scan_summary.npz"),
-        x0_half_nm=x0_arr, x0_full_nm=x_full, E_eV=E_eV, w_norm=w_norm,
-        Gamma_full=G_full, t_e_fs=t_e_ref, Ez_at_e_V_per_nm=Ee_half,
-        L_nm=L_nm, R_nm=R_nm, v=v_el,
-    )
+        # ---- Save consolidated scan data
+        np.savez_compressed(
+            summary_path,
+            x0_half_nm=x0_arr, x0_full_nm=x_full, E_eV=E_eV, w_norm=w_norm,
+            Gamma_full=G_full, t_e_fs=t_e_ref, Ez_at_e_V_per_nm=Ee_half,
+            L_nm=L_nm, R_nm=R_nm, v=v_el,
+        )
+        n_traj = len(run_dirs)
+    elif os.path.exists(summary_path):
+        sd = np.load(summary_path)
+        x0_arr = sd['x0_half_nm']
+        x_full = sd['x0_full_nm']
+        E_eV = sd['E_eV']
+        w_norm = sd['w_norm']
+        G_full = sd['Gamma_full']
+        t_e_ref = sd['t_e_fs']
+        Ee_half = sd['Ez_at_e_V_per_nm']
+        L_nm = float(sd['L_nm'])
+        R_nm = float(sd['R_nm'])
+        v_el = float(sd['v'])
+        # Recover non-negative half-scan slice for spatial_dispersion
+        pos_half = x_full >= -1e-6
+        G_half = G_full[pos_half]
+        n_traj = len(x0_arr)
+    else:
+        raise FileNotFoundError(
+            f"no x0_* trajectory directories with eels_line.npz or scan_summary.npz in {scan_dir}"
+        )
 
     # ---- Fig. 2(h): Ez at moving electron + return time t_1 + t_2
     sel_t = (t_e_ref >= 0.0) & (t_e_ref <= 5.0)
     if sel_t.any():
         fig, ax = plt.subplots(figsize=(6, 5))
         M = Ee_half[:, sel_t].T * 1e6                   # V/nm -> kV/m
-        lim = np.nanpercentile(np.abs(M), 98) or 1.0
-        ex = [x0_arr[0] / 1000.0, x0_arr[-1] / 1000.0,
-              t_e_ref[sel_t][0], t_e_ref[sel_t][-1]]
+        t_sel = t_e_ref[sel_t]
+        # Scale colorbar to the post-prompt returning-wave window (t >= 1.5 fs)
+        # so the faint returning SPP ridge along t_1 + t_2 is clearly visible
+        # instead of being washed out by the ~4000 kV/m direct passage peak.
+        late = t_sel >= 1.5
+        lim = (np.nanpercentile(np.abs(M[late]), 95) if late.any() else 0.0) or (
+            np.nanpercentile(np.abs(M), 98) or 1.0
+        )
+        ex = [x0_arr[0] / 1000.0, x0_arr[-1] / 1000.0, t_sel[0], t_sel[-1]]
         im = ax.imshow(M, origin='lower', aspect='auto', extent=ex,
                        cmap='RdBu_r', vmin=-lim, vmax=lim)
         xf = np.linspace(x0_arr[0], x0_arr[-1], 200)
@@ -413,7 +446,7 @@ def analyse_scan(scan_dir, emin=0.05, emax=7.5, ne=800, taper_frac=0.12,
         ax.set_xlabel(r'$x_0$ ($\mu$m)'); ax.set_ylabel('t (fs)')
         ax.set_title(r'Fig. 2(h): $E_z^{\rm ind}(z_e(t), t)$ at electron position')
         ax.legend(loc='upper right')
-        fig.colorbar(im, ax=ax, label=r'$E_z^{\rm ind}$ (kV m$^{-1}$)')
+        fig.colorbar(im, ax=ax, extend='both', label=r'$E_z^{\rm ind}$ (kV m$^{-1}$)')
         fig.savefig(os.path.join(scan_dir, "fig2h_electron_field.png"),
                     dpi=200, bbox_inches='tight')
         plt.close(fig)
@@ -461,19 +494,20 @@ def analyse_scan(scan_dir, emin=0.05, emax=7.5, ne=800, taper_frac=0.12,
 
     # ---- Fig. 3(h): Dispersion relation |Gamma_EELS(k, w)| + analytical cylinder
     k_norm, disp = spatial_dispersion(x0_arr, G_half, wp_eV=WP_AG_EV)
-    sel_k = k_norm <= 2.0
+    k_max = min(2.0, float(k_norm[-1]))
+    sel_k = k_norm <= k_max
     fig, ax = plt.subplots(figsize=(6.5, 5))
     ex = [k_norm[sel_k][0], k_norm[sel_k][-1], w_norm[0], w_norm[-1]]
     ax.imshow(disp[sel_k].T, origin='lower', aspect='auto', extent=ex,
               cmap='viridis', vmax=np.nanpercentile(disp[sel_k], 99.5) or 1.0)
-    kk = np.linspace(0.02, 2.0, 200)
+    kk = np.linspace(0.02, k_max, 200)
     for n_ord, ls, lbl in [(0, '-', 'inf. cylinder n=0'),
                            (1, '--', 'inf. cylinder n=1')]:
         wn = cylinder_dispersion(R_nm, kk, n=n_ord, wp_eV=WP_AG_EV)
         ax.plot(kk, wn, color='hotpink', ls=ls, lw=1.6, label=lbl)
     ax.plot(kk, kk, 'w-', lw=1.2, label='light line')
     ax.plot(kk, v_el * kk, 'r-', lw=1.2, label=f'v={v_el}c')
-    ax.set_xlim(0, 2.0); ax.set_ylim(0, min(0.8, w_norm[-1]))
+    ax.set_xlim(0, k_max); ax.set_ylim(0, min(0.8, w_norm[-1]))
     ax.set_xlabel(r'$k / k_p$'); ax.set_ylabel(r'$\omega / \omega_p$')
     ax.set_title(r'Fig. 3(h): $|\Gamma_{\rm EELS}(k, \omega)|$')
     ax.legend(loc='lower right', fontsize=8)
@@ -529,7 +563,7 @@ def analyse_scan(scan_dir, emin=0.05, emax=7.5, ne=800, taper_frac=0.12,
                     dpi=200, bbox_inches='tight')
         plt.close(fig)
 
-    print(f"Scan analysis complete ({len(run_dirs)} trajectories) -> {scan_dir}")
+    print(f"Scan analysis complete ({n_traj} trajectories) -> {scan_dir}")
 
 
 if __name__ == "__main__":

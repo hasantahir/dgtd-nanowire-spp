@@ -125,9 +125,8 @@ def build_dimer_mesh(out_path="dimer_5nm.msh", R=15.0, L_each=600.0, gap=5.0,
 
     # Report element counts & insphere ratio
     etype = 11 if mesh_order == 2 else 4
-    _, _, nt = gmsh.model.mesh.getElementsByType(etype)
-    nc = 10 if mesh_order == 2 else 4
-    n_tets = len(nt) // nc
+    etags, nt = gmsh.model.mesh.getElementsByType(etype)
+    n_tets = len(etags)
     print(f"dimer mesh '{out_path}': R={R} nm, 2 x L={L_each} nm, gap={gap} nm, "
           f"{n_tets} {'Tet10' if mesh_order == 2 else 'Tet4'}s", flush=True)
 

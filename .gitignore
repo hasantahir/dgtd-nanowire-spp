@@ -5,6 +5,8 @@ scan_out/
 scan_*/
 results/
 results_*/
+ieee_tap_results/
+oblique_out/
 validate_out/
 frames/
 frames_ho/

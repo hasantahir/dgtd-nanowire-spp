@@ -152,14 +152,14 @@ def make_fig_b_scaling(bench_json, outdir):
     with open(bench_json) as fh:
         Bdata = json.load(fh)
 
-    fig = plt.figure(figsize=(13.5, 4.4))
-    gs = fig.add_gridspec(1, 3, wspace=0.30)
+    fig = plt.figure(figsize=(14.8, 4.5))
+    gs = fig.add_gridspec(1, 3, wspace=0.46)
 
     # (a) Multirate LTS-AB3 speedup vs global RK4 on paper_mesh + dimer_5nm
     ax0 = fig.add_subplot(gs[0, 0])
-    for key, label, col, mk in [
-        ("lts_single", "Single nanowire ($r_{\\max}/r_{\\min} \\approx 47$)", "#1f77b4", "o-"),
-        ("lts_dimer",  "5 nm gap dimer ($r_{\\max}/r_{\\min} \\approx 100$)", "#d62728", "s-"),
+    for key, base_label, col, mk in [
+        ("lts_single", "Single nanowire", "#1f77b4", "o-"),
+        ("lts_dimer",  "5 nm gap dimer",  "#d62728", "s-"),
     ]:
         rows = Bdata.get(key, [])
         if not rows:
@@ -167,13 +167,17 @@ def make_fig_b_scaling(bench_json, outdir):
         ts = [r["n_tiers"] for r in rows]
         sp_rk4 = [r["speedup_vs_rk4"] for r in rows]
         sp_th = [1.0 / r["work_frac"] for r in rows]
-        ax0.plot(ts, sp_rk4, mk, color=col, lw=1.8, ms=6, label=f"{label} (measured vs RK4)")
-        ax0.plot(ts, sp_th, ":", color=col, lw=1.2, alpha=0.7, label=f"{label.split('(')[0].strip()} (1/work)")
+        ratio = rows[0]["r_max_nm"] / max(rows[0]["r_min_nm"], 1e-9)
+        ax0.plot(ts, sp_rk4, mk, color=col, lw=1.8, ms=6,
+                 label=rf"{base_label} ($r_{{\max}}/r_{{\min}}={ratio:.0f}$, meas.)")
+        ax0.plot(ts, sp_th, ":", color=col, lw=1.2, alpha=0.75,
+                 label=f"{base_label} (1/work bound)")
     ax0.axhline(1.0, color="gray", ls="--", lw=0.9)
     ax0.set_xlabel("Number of 2:1-graded LTS tiers $L$")
     ax0.set_ylabel("Speedup over global RK4(5)")
     ax0.set_title("(a) Multirate AB3-LTS Scaling (RTX A5000)")
-    ax0.legend(loc="upper left", fontsize=7.5)
+    ax0.set_ylim(0.85, 4.25)
+    ax0.legend(loc="lower right", fontsize=7.5, framealpha=0.92)
     ax0.grid(alpha=0.25)
 
     # (b) Batched Multi-Trajectory GPU-DGTD: throughput & VRAM per trajectory

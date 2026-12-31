@@ -82,10 +82,26 @@ def _wire_outline(ax, R_um, L_um):
     ax.plot(-hc - R_um * np.cos(th), R_um * np.sin(th), **kw)
 
 
+def _draw_electron_trajectory(ax, tp, v, x0_um, theta_deg, xlim, zlim):
+    """Plot the (possibly oblique) electron trajectory guide and live marker."""
+    th = np.deg2rad(float(theta_deg or 0.0))
+    sin_th, cos_th = float(np.sin(th)), float(np.cos(th))
+    # Subtle dotted trajectory line across the viewport
+    s_span = np.array([-3.0, 3.0])
+    ax.plot(x0_um + s_span * sin_th, s_span * cos_th,
+            color='red', ls=':', lw=0.9, alpha=0.55, zorder=4)
+    # Exact moving electron position r_e(t) = (x0 + s_e sin(th), s_e cos(th))
+    s_e = v * c * tp / 1000.0
+    x_e = x0_um + s_e * sin_th
+    z_e = s_e * cos_th
+    if xlim[0] <= x_e <= xlim[1] and zlim[0] <= z_e <= zlim[1]:
+        ax.plot(x_e, z_e, 'o', color='red', ms=5.5, mec='white', mew=0.6, zorder=5)
+
+
 def _render_plane_frame(args):
     """Top-level picklable worker for parallel PNG frame rendering."""
     (f, x, z, out_png, t_center_fs, lo, hi, offset, label,
-     ext, pml, R_um, L_um, v, x0_um, xlim, zlim, dpi) = args
+     ext, pml, R_um, L_um, v, x0_um, theta_deg, xlim, zlim, dpi) = args
     d = np.load(f)
     t_fs = float(d['t_fs'])
     E = np.asarray(d['E'], float)
@@ -99,12 +115,13 @@ def _render_plane_frame(args):
         ax.add_patch(plt.Rectangle((-px, -pz), 2 * px, 2 * pz, fill=False,
                                    edgecolor='w', ls='--', lw=0.7, alpha=0.6))
     _wire_outline(ax, R_um, L_um)
-    z_e = v * c * tp / 1000.0
-    if zlim[0] <= z_e <= zlim[1]:
-        ax.plot(x0_um, z_e, 'o', color='red', ms=5, zorder=5)
+    _draw_electron_trajectory(ax, tp, v, x0_um, theta_deg, xlim, zlim)
     ax.set_xlim(*xlim); ax.set_ylim(*zlim); ax.set_aspect('equal')
     ax.set_xlabel('x (µm)'); ax.set_ylabel('z (µm)')
-    ax.set_title(f't = {tp:+.2f} fs')
+    title = f't = {tp:+.2f} fs'
+    if theta_deg is not None:
+        title += rf'  ($\theta = {theta_deg:.0f}^\circ$)'
+    ax.set_title(title)
     cb = fig.colorbar(im, ax=ax, pad=0.02, fraction=0.03)
     cb.set_label(label)
     fig.savefig(out_png, dpi=dpi, bbox_inches='tight')
@@ -127,6 +144,7 @@ def make_frames(outdir, t_center_fs=None, scale="absolute", vmin=None,
         t_center_fs = info.get("t_center_fs", 15.0)
     e_unit = info.get("e_unit_V_per_nm", E_UNIT_V_PER_NM)
     x0_um = info.get("x0", 360.0) / 1000.0
+    theta_deg = float(info["theta_deg"]) if "theta_deg" in info else None
     v = info.get("v", 0.4)
     R_um = info.get("R", 15.0) / 1000.0
     L_um = info.get("L", 1200.0) / 1000.0
@@ -170,7 +188,7 @@ def make_frames(outdir, t_center_fs=None, scale="absolute", vmin=None,
             tag = os.path.basename(f).split("_")[-1].replace(".npz", "")
             out_png = os.path.join(frames_dir, f"f_{tag}.png")
             tasks.append((f, x, z, out_png, t_center_fs, lo, hi, offset, label,
-                          ext, pml, R_um, L_um, v, x0_um, xlim, zlim, dpi))
+                          ext, pml, R_um, L_um, v, x0_um, theta_deg, xlim, zlim, dpi))
         print(f"rendering {len(tasks)} frames across {workers} CPU workers")
         with ProcessPoolExecutor(max_workers=workers) as ex:
             list(ex.map(_render_plane_frame, tasks))
@@ -186,12 +204,13 @@ def make_frames(outdir, t_center_fs=None, scale="absolute", vmin=None,
                 ax.add_patch(plt.Rectangle((-px, -pz), 2 * px, 2 * pz, fill=False,
                                            edgecolor='w', ls='--', lw=0.7, alpha=0.6))
             _wire_outline(ax, R_um, L_um)
-            z_e = v * c * tp / 1000.0
-            if zlim[0] <= z_e <= zlim[1]:
-                ax.plot(x0_um, z_e, 'o', color='red', ms=5, zorder=5)
+            _draw_electron_trajectory(ax, tp, v, x0_um, theta_deg or 0.0, xlim, zlim)
             ax.set_xlim(*xlim); ax.set_ylim(*zlim); ax.set_aspect('equal')
             ax.set_xlabel('x (µm)'); ax.set_ylabel('z (µm)')
-            ax.set_title(f't = {tp:+.2f} fs')
+            title = f't = {tp:+.2f} fs'
+            if theta_deg is not None:
+                title += rf'  ($\theta = {theta_deg:.0f}^\circ$)'
+            ax.set_title(title)
             cb = fig.colorbar(im, ax=ax, pad=0.02, fraction=0.03)
             cb.set_label(label)
             tag = os.path.basename(f).split("_")[-1].replace(".npz", "")
@@ -292,10 +311,11 @@ def eels_spectrum(outdir, emin=0.05, emax=7.5, ne=1000, taper_frac=0.12):
     plt.close(fig)
 
     # --- 3. Induced field acting ON the moving electron (Paper Fig. S8b-c)
+    theta_deg = float(d['theta_deg']) if 'theta_deg' in d.files else float(info.get("theta_deg", 0.0))
     t_e_fs, Ez_e_V_per_nm, inside = field_at_electron(t, zl, Ez, v, t_c)
     if inside.any():
         Ez_e_V_per_um = Ez_e_V_per_nm * 1e3
-        t_ret, _, _ = return_time(x0, L_nm, v, vg=0.5, delta_fs=1.0)
+        t_ret, _, _ = return_time(x0, L_nm, v, vg=0.5, delta_fs=1.0, theta_deg=theta_deg)
         fig, axes = plt.subplots(2, 1, figsize=(7.5, 6.0))
         m1 = inside & (t_e_fs >= -1.5) & (t_e_fs <= 5.5)
         axes[0].plot(t_e_fs[m1], Ez_e_V_per_um[m1], lw=1.5)

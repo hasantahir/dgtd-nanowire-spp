@@ -157,3 +157,33 @@ def test_oblique_return_time_pythagorean_and_doppler_shift():
         xe = v * np.sin(th) * t_arr
         ze = v * np.cos(th) * t_arr
         np.testing.assert_allclose((xe - dx_fs) ** 2 + ze ** 2, t2 ** 2, rtol=1e-12)
+
+
+def test_postprocess_oblique_trajectory_overlay():
+    """Movie overlay plots the tilted trajectory and marker for oblique runs and handles None."""
+    import matplotlib.pyplot as plt
+    from dgtd.postprocess import _draw_electron_trajectory
+
+    fig, ax = plt.subplots()
+    tp, v, x0_um, theta_deg = -5.0, 0.4, 0.2, 60.0
+    _draw_electron_trajectory(ax, tp, v, x0_um, theta_deg, (-1.2, 1.2), (-0.8, 0.8))
+    assert len(ax.lines) == 2
+    guide, marker = ax.lines
+    th = np.deg2rad(theta_deg)
+    s_e = v * C_NM_PER_FS * tp / 1000.0
+    np.testing.assert_allclose(marker.get_xdata(), [x0_um + s_e * np.sin(th)], rtol=1e-12)
+    np.testing.assert_allclose(marker.get_ydata(), [s_e * np.cos(th)], rtol=1e-12)
+    # Guide line slope matches sin(theta) / cos(theta)
+    gx, gz = guide.get_xdata(), guide.get_ydata()
+    np.testing.assert_allclose(gx[1] - gx[0], 6.0 * np.sin(th), rtol=1e-12)
+    np.testing.assert_allclose(gz[1] - gz[0], 6.0 * np.cos(th), rtol=1e-12)
+    plt.close(fig)
+
+    # Legacy runs with theta_deg=None default cleanly to vertical (0 deg)
+    fig, ax = plt.subplots()
+    _draw_electron_trajectory(ax, tp, v, x0_um, None, (-1.2, 1.2), (-0.8, 0.8))
+    marker = ax.lines[1]
+    np.testing.assert_allclose(marker.get_xdata(), [x0_um], rtol=1e-12)
+    np.testing.assert_allclose(marker.get_ydata(), [s_e], rtol=1e-12)
+    plt.close(fig)
+

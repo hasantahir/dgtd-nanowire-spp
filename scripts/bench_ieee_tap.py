@@ -12,6 +12,7 @@ Usage on reznor (RTX A5000):
     python scripts/bench_ieee_tap.py paper_mesh.msh --fp32 --scan-dir scan_out
 """
 import argparse
+import json
 import os
 import time
 import numpy as np
@@ -233,15 +234,157 @@ def verify_gpu_kernels(cp, dtype):
         raise RuntimeError(f"LTS GPU/CPU mismatch: {err_l:.3e}")
 
 
+def _bench_lts_on_mesh(mesh_path, lts_tiers, steps, dtype, xp, gpu, _erf,
+                       L_wire=L_WIRE, R_wire=R_WIRE):
+    """Benchmark global RK4 baseline + Multirate AB3-LTS across tier counts on a mesh."""
+    ref = build_reference_full(ORDER)
+    Np, Nfp = ref['Np'], ref['Nfp']
+    Dr, Ds, Dt = ref['Dr'], ref['Ds'], ref['Dt']
+
+    VX, EToV_raw, metal_raw = read_tets(mesh_path, L_wire=L_wire, R_wire=R_wire)
+    is_tet10 = (EToV_raw.shape[1] == 10)
+    EToV_raw, _ = orient_tet10(VX, EToV_raw) if is_tet10 else orient_tets(VX, EToV_raw)
+    hx, hy, hz = [float(np.abs(VX[:, i]).max()) for i in range(3)]
+    vc = VX[EToV_raw[:, :4]]
+    pml_raw = np.any(
+        (np.abs(vc[:, :, 0]) > hx - PML_NM)
+        | (np.abs(vc[:, :, 1]) > hy - PML_NM)
+        | (np.abs(vc[:, :, 2]) > hz - PML_NM),
+        axis=1,
+    )
+    _, EToV_b, metal_b, pml_b, K_m, K_p = reorder_elements(EToV_raw, metal_raw, pml_raw)
+    EToV = EToV_b[:, :4]
+    K = len(EToV)
+    r_in = _insphere(VX, EToV)
+    r_ratio = float(r_in.max() / r_in.min())
+    dt_rk4 = C_CFL * float(r_in.min()) / (ORDER + 1) ** 2
+    nsteps_200 = int(200.0 * c_phys / dt_rk4)
+    print(f"\n[mesh '{mesh_path}'] K={K}, r_min={r_in.min():.3f} nm, "
+          f"r_max={r_in.max():.2f} nm (ratio={r_ratio:.1f}x)", flush=True)
+
+    # Global RK4 baseline on this mesh
+    if is_tet10:
+        is_c, _ = detect_curved_tets(VX, EToV_b)
+        x, y, z = build_nodes_tet10(VX, EToV_b, ref)
+        c_ops = build_curved_operators(VX, EToV_b, np.where(is_c)[0], ref)
+    else:
+        x, y, z = build_nodes_highorder(VX, EToV, ref)
+        c_ops = None
+    rx, ry, rz, sx, sy, sz, tx, ty, tz, _ = geometric_factors(x, y, z, Dr, Ds, Dt)
+    nx, ny, nz, _, Fs, _ = normals_surface(x, y, z, Dr, Ds, Dt, ref['fmask'], Nfp)
+    vM, vP, EToE_b, _ = build_face_connectivity(EToV, x, y, z, ref['fmask'], Nfp)
+    sig_x, sig_y, sig_z, _ = build_pml_profiles(x, y, z, hx, hy, hz, PML_NM, PML_SIGMA_MAX)
+    pml_coeffs = CFSUPML(sig_x, sig_y, sig_z, pml_b, alpha=PML_ALPHA, xp=xp, dtype=dtype).coeffs
+    op = dict(Dr=Dr, Ds=Ds, Dt=Dt, LIFT=ref['LIFT'],
+              rx=rx, ry=ry, rz=rz, sx=sx, sy=sy, sz=sz, tx=tx, ty=ty, tz=tz,
+              nx=nx, ny=ny, nz=nz, Fscale=Fs, vmapM=vM, vmapP=vP, mapB=(vM == vP),
+              K=K, Np=Np, Nfp=Nfp)
+    src0 = dict(xm=x[:K_m], ym=y[:K_m], zm=z[:K_m], v=SRC_V, x0=0.0, y0=R_WIRE + SRC_B,
+                sigma=SIGMA_E, q=Q_AMP, t_center=15.0 * c_phys, ramp_len=5.0 * c_phys,
+                profile="gaussian", theta_deg=0.0, erf=_erf)
+    ws1 = FastDGTDWorkspace(
+        op, K_metal=K_m, K_phys=K_p, wp2=WP2, gamma=GAMMA,
+        bc="silver-muller", absorber="pml", pml_coeffs=pml_coeffs,
+        pml_alpha=PML_ALPHA, src_params=src0, curved_ops=c_ops, xp=xp, dtype=dtype,
+    )
+    for s in range(3):
+        for i in range(5):
+            ws1.compute_rhs((s + RK4C[i]) * dt_rk4)
+            ws1.rk4_stage_update(RK4A[i], RK4B[i], dt_rk4)
+    if gpu:
+        xp.cuda.Stream.null.synchronize()
+    t0 = time.perf_counter()
+    for s in range(steps):
+        for i in range(5):
+            ws1.compute_rhs((s + 3 + RK4C[i]) * dt_rk4)
+            ws1.rk4_stage_update(RK4A[i], RK4B[i], dt_rk4)
+    if gpu:
+        xp.cuda.Stream.null.synchronize()
+    base_rate = steps / (time.perf_counter() - t0)
+    base_hrs = nsteps_200 / base_rate / 3600.0
+    print(f"  Global RK4 baseline: {base_rate:.2f} step/s ({base_hrs:.2f} h / 200fs)", flush=True)
+    del ws1
+    if gpu:
+        xp.get_default_memory_pool().free_all_blocks()
+
+    dt0_ab3 = (0.70 / 3.34) * dt_rk4
+    rows = []
+    for max_t in lts_tiers:
+        tiers_raw, work_frac = assign_lts_tiers(r_in, EToE_b, max_tiers=max_t)
+        _, EToV_l, metal_l, pml_l, tiers_l, t_s, t_e = reorder_elements_lts(
+            EToV_b, metal_b, pml_b, tiers_raw
+        )
+        EToV4_l = EToV_l[:, :4]
+        if is_tet10:
+            is_c_l, _ = detect_curved_tets(VX, EToV_l)
+            xl, yl, zl = build_nodes_tet10(VX, EToV_l, ref)
+            c_ops_l = build_curved_operators(VX, EToV_l, np.where(is_c_l)[0], ref)
+        else:
+            xl, yl, zl = build_nodes_highorder(VX, EToV4_l, ref)
+            c_ops_l = None
+        rxl, ryl, rzl, sxl, syl, szl, txl, tyl, tzl, _ = geometric_factors(xl, yl, zl, Dr, Ds, Dt)
+        nxl, nyl, nzl, _, Fsl, _ = normals_surface(xl, yl, zl, Dr, Ds, Dt, ref['fmask'], Nfp)
+        vMl, vPl, EToE_l, _ = build_face_connectivity(EToV4_l, xl, yl, zl, ref['fmask'], Nfp)
+        sxl_p, syl_p, szl_p, _ = build_pml_profiles(xl, yl, zl, hx, hy, hz, PML_NM, PML_SIGMA_MAX)
+        pml_c_l = CFSUPML(sxl_p, syl_p, szl_p, pml_l, alpha=PML_ALPHA, xp=xp, dtype=dtype).coeffs
+        op_l = dict(Dr=Dr, Ds=Ds, Dt=Dt, LIFT=ref['LIFT'],
+                    rx=rxl, ry=ryl, rz=rzl, sx=sxl, sy=syl, sz=szl, tx=txl, ty=tyl, tz=tzl,
+                    nx=nxl, ny=nyl, nz=nzl, Fscale=Fsl,
+                    vmapM=vMl, vmapP=vPl, mapB=(vMl == vPl), K=K, Np=Np, Nfp=Nfp)
+        src_l = dict(xm=xl[metal_l], ym=yl[metal_l], zm=zl[metal_l],
+                     v=SRC_V, x0=0.0, y0=R_WIRE + SRC_B, sigma=SIGMA_E, q=Q_AMP,
+                     t_center=15.0 * c_phys, ramp_len=5.0 * c_phys,
+                     profile="gaussian", theta_deg=0.0, erf=_erf)
+        ws_l = LTSDGTDWorkspace(
+            op_l, tiers=tiers_l, tier_starts=t_s, tier_ends=t_e, EToE=EToE_l,
+            metal_mask=metal_l, pml_mask=pml_l, wp2=WP2, gamma=GAMMA,
+            bc="silver-muller", absorber="pml", pml_coeffs=pml_c_l,
+            pml_alpha=PML_ALPHA, src_params=src_l, curved_ops=c_ops_l,
+            xp=xp, dtype=dtype,
+        )
+        n_sub = ws_l.substeps_per_macro
+        n_macro = max(3, (steps * 5) // n_sub)
+        t_cur = 0.0
+        for _ in range(2):
+            t_cur = ws_l.step_macro(t_cur, dt0_ab3)
+        if gpu:
+            xp.cuda.Stream.null.synchronize()
+        t0 = time.perf_counter()
+        for _ in range(n_macro):
+            t_cur = ws_l.step_macro(t_cur, dt0_ab3)
+        if gpu:
+            xp.cuda.Stream.null.synchronize()
+        el = time.perf_counter() - t0
+        sim_fs = (n_macro * n_sub * dt0_ab3) / c_phys
+        hrs_200 = (200.0 / sim_fs) * (el / 3600.0)
+        counts = [int(t_e[l] - t_s[l]) for l in range(ws_l.n_tiers)]
+        sp = base_hrs / hrs_200
+        print(f"  LTS-AB3 ({ws_l.n_tiers} tiers, work={work_frac:.3f}, counts={counts}): "
+              f"{hrs_200:.2f} h / 200fs ({sp:.2f}x vs RK4)", flush=True)
+        rows.append(dict(
+            n_tiers=int(ws_l.n_tiers), work_frac=float(work_frac),
+            counts=counts, hrs_200fs=float(hrs_200), speedup_vs_rk4=float(sp),
+            r_min_nm=float(r_in.min()), r_max_nm=float(r_in.max()),
+        ))
+        del ws_l
+        if gpu:
+            xp.get_default_memory_pool().free_all_blocks()
+    return base_hrs, rows
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("mesh", nargs="?", default="paper_mesh.msh")
+    ap.add_argument("--dimer-mesh", default=None,
+                    help="optional 5 nm nanogap dimer mesh for multiscale LTS scaling")
     ap.add_argument("--fp32", action="store_true")
-    ap.add_argument("--steps", type=int, default=30)
-    ap.add_argument("--batches", type=int, nargs="+", default=[1, 2, 4])
+    ap.add_argument("--steps", type=int, default=25)
+    ap.add_argument("--batches", type=int, nargs="+", default=[1, 2, 4, 8])
     ap.add_argument("--lts-tiers", type=int, nargs="+", default=[1, 2, 3, 4])
+    ap.add_argument("--dimer-tiers", type=int, nargs="+", default=[1, 2, 3, 4, 5])
     ap.add_argument("--scan-dir", default="scan_out")
+    ap.add_argument("--json-out", default=None)
     a = ap.parse_args()
 
     if a.scan_dir and os.path.isdir(a.scan_dir):
@@ -333,6 +476,7 @@ def main():
     if gpu:
         cp.get_default_memory_pool().free_all_blocks()
 
+    batched_rows = []
     for B in a.batches:
         trajs = [
             dict(x0=float(100.0 * b), y0=R_WIRE + SRC_B, theta_deg=float(10.0 * b),
@@ -364,71 +508,41 @@ def main():
         vram_mb = (cp.get_default_memory_pool().used_bytes() / (1024 ** 2)) if gpu else 0.0
         print(f"  BatchedDGTDWorkspace (B={B}):     {agg_rate:6.2f} traj-step/s "
               f"({agg_rate / base_rate:.2f}x vs B=1, "
-              f"{nsteps_200 / agg_rate / 3600:.2f} h/traj, VRAM={vram_mb:.0f} MiB)")
+              f"{nsteps_200 / agg_rate / 3600:.2f} h/traj, VRAM={vram_mb:.0f} MiB)", flush=True)
+        batched_rows.append(dict(
+            B=int(B), agg_traj_step_s=float(agg_rate),
+            speedup_vs_rk4=float(agg_rate / base_rate),
+            hrs_200fs=float(nsteps_200 / agg_rate / 3600.0),
+            vram_mib=float(vram_mb),
+        ))
         del ws_b
         if gpu:
             cp.get_default_memory_pool().free_all_blocks()
 
-    # ---- Algorithm 2: Multirate AB3 Local Time Stepping Benchmark
-    print("\n=== Algorithm 2: Multirate AB3 Local Time Stepping (LTS) ===")
-    # Safe AB3 fine step: |lambda * dt_AB3| <= 0.72 vs RK4(5) 3.34 => dt_AB3 = (0.72/3.34)*dt_rk4
-    # (1 RHS eval per AB3 step vs 5 RHS evals per RK4 step!)
-    dt0_ab3 = (0.70 / 3.34) * dt_rk4
-    for max_t in a.lts_tiers:
-        tiers_raw, work_frac = assign_lts_tiers(r_in, EToE_b, max_tiers=max_t)
-        perm_l, EToV_l, metal_l, pml_l, tiers_l, t_s, t_e = reorder_elements_lts(
-            EToV_b, metal_b, pml_b, tiers_raw
+    # ---- Algorithm 2: Multirate AB3 Local Time Stepping Benchmark (single wire + optional dimer)
+    print("\n=== Algorithm 2: Multirate AB3 Local Time Stepping (LTS) ===", flush=True)
+    base_single_hrs, lts_single_rows = _bench_lts_on_mesh(
+        a.mesh, a.lts_tiers, a.steps, dtype, xp, gpu, _erf
+    )
+    lts_dimer_rows = []
+    base_dimer_hrs = None
+    if a.dimer_mesh and os.path.exists(a.dimer_mesh):
+        base_dimer_hrs, lts_dimer_rows = _bench_lts_on_mesh(
+            a.dimer_mesh, a.dimer_tiers, a.steps, dtype, xp, gpu, _erf
         )
-        EToV4_l = EToV_l[:, :4]
-        if is_tet10:
-            is_c_l, _ = detect_curved_tets(VX, EToV_l)
-            xl, yl, zl = build_nodes_tet10(VX, EToV_l, ref)
-            c_ops_l = build_curved_operators(VX, EToV_l, np.where(is_c_l)[0], ref)
-        else:
-            xl, yl, zl = build_nodes_highorder(VX, EToV4_l, ref)
-            c_ops_l = None
-        rxl, ryl, rzl, sxl, syl, szl, txl, tyl, tzl, _ = geometric_factors(xl, yl, zl, Dr, Ds, Dt)
-        nxl, nyl, nzl, _, Fsl, _ = normals_surface(xl, yl, zl, Dr, Ds, Dt, ref['fmask'], Nfp)
-        vMl, vPl, EToE_l, _ = build_face_connectivity(EToV4_l, xl, yl, zl, ref['fmask'], Nfp)
-        sxl_p, syl_p, szl_p, _ = build_pml_profiles(xl, yl, zl, hx, hy, hz, PML_NM, PML_SIGMA_MAX)
-        pml_c_l = CFSUPML(sxl_p, syl_p, szl_p, pml_l, alpha=PML_ALPHA, xp=xp, dtype=dtype).coeffs
-        op_l = dict(Dr=Dr, Ds=Ds, Dt=Dt, LIFT=ref['LIFT'],
-                    rx=rxl, ry=ryl, rz=rzl, sx=sxl, sy=syl, sz=szl, tx=txl, ty=tyl, tz=tzl,
-                    nx=nxl, ny=nyl, nz=nzl, Fscale=Fsl,
-                    vmapM=vMl, vmapP=vPl, mapB=(vMl == vPl), K=K, Np=Np, Nfp=Nfp)
-        src_l = dict(xm=xl[metal_l], ym=yl[metal_l], zm=zl[metal_l],
-                     v=SRC_V, x0=360.0, y0=R_WIRE + SRC_B, sigma=SIGMA_E, q=Q_AMP,
-                     t_center=15.0 * c_phys, ramp_len=5.0 * c_phys,
-                     profile="gaussian", theta_deg=0.0, erf=_erf)
-        ws_l = LTSDGTDWorkspace(
-            op_l, tiers=tiers_l, tier_starts=t_s, tier_ends=t_e, EToE=EToE_l,
-            metal_mask=metal_l, pml_mask=pml_l, wp2=WP2, gamma=GAMMA,
-            bc="silver-muller", absorber="pml", pml_coeffs=pml_c_l,
-            pml_alpha=PML_ALPHA, src_params=src_l, curved_ops=c_ops_l,
-            xp=xp, dtype=dtype,
+
+    if a.json_out:
+        os.makedirs(os.path.dirname(os.path.abspath(a.json_out)), exist_ok=True)
+        payload = dict(
+            baseline_rk4_200fs_h=float(base_single_hrs),
+            baseline_rk4_dimer_200fs_h=float(base_dimer_hrs) if base_dimer_hrs else None,
+            batched_single=batched_rows,
+            lts_single=lts_single_rows,
+            lts_dimer=lts_dimer_rows,
         )
-        n_sub = ws_l.substeps_per_macro
-        n_macro = max(4, (a.steps * 5) // n_sub)
-        t_cur = 0.0
-        for _ in range(2):
-            t_cur = ws_l.step_macro(t_cur, dt0_ab3)
-        if gpu:
-            cp.cuda.Stream.null.synchronize()
-        t0 = time.perf_counter()
-        for _ in range(n_macro):
-            t_cur = ws_l.step_macro(t_cur, dt0_ab3)
-        if gpu:
-            cp.cuda.Stream.null.synchronize()
-        el = time.perf_counter() - t0
-        sim_fs = (n_macro * n_sub * dt0_ab3) / c_phys
-        hrs_200 = (200.0 / sim_fs) * (el / 3600.0)
-        base_hrs = nsteps_200 / base_rate / 3600.0
-        counts = [int(t_e[l] - t_s[l]) for l in range(ws_l.n_tiers)]
-        print(f"  LTS-AB3 ({ws_l.n_tiers} tiers, work={work_frac:.2f}, counts={counts}): "
-              f"{hrs_200:.2f} h / 200fs-traj ({base_hrs / hrs_200:.2f}x vs global RK4)")
-        del ws_l
-        if gpu:
-            cp.get_default_memory_pool().free_all_blocks()
+        with open(a.json_out, "w") as fh:
+            json.dump(payload, fh, indent=2)
+        print(f"\nSaved structured benchmark results -> {a.json_out}", flush=True)
 
 
 if __name__ == "__main__":

@@ -137,22 +137,42 @@ def round_trip_time(x0_nm, L_nm, vg):
     return 2.0 * dist_nm / (float(vg) * C_NM_PER_FS)
 
 
-def return_time(x0_nm, L_nm, v, vg, delta_fs=0.0):
+def return_time(x0_nm, L_nm, v, vg, delta_fs=0.0, theta_deg=0.0, cap="nearest"):
     """
-    Return time t_R = t_1 + t_2 (+ delta) from Paper Eq. (8):
-        v^2 (t_1 + t_2 + delta)^2 + t_1^2 v_G^2 = t_2^2 c^2
-    where t_1 = (L/2 - |x0|) / v_G is the SPP travel time to the nearest cap
-    and t_2 is the vacuum light travel time from that cap back to the electron.
+    Generalized return time t_R = t_1 + t_2 (+ delta) for normal or oblique
+    incidence at angle `theta_deg` in the xz-plane (generalizes Paper Eq. 8):
+
+        (d_x - v sin(theta) T)^2 + (v cos(theta) T)^2 = (c t_2)^2,
+        T = t_1 + t_2 + delta,   t_1 = |d_x| / v_G,   d_x = x_cap - x_0.
+
+    Parameters
+    ----------
+    cap : "nearest" (default, Paper Eq. 8), "right" (+L/2), or "left" (-L/2).
 
     Returns (t_arrival_fs, t1_fs, t2_fs) with t_arrival_fs = t_1 + t_2 + delta.
     """
     x0 = np.asarray(x0_nm, dtype=float)
-    t1 = np.maximum(0.0, 0.5 * L_nm - np.abs(x0)) / (float(vg) * C_NM_PER_FS)
+    if cap == "right":
+        dx_nm = 0.5 * L_nm - x0
+    elif cap == "left":
+        dx_nm = -0.5 * L_nm - x0
+    elif cap == "nearest":
+        dx_nm = np.where(x0 >= 0.0, 0.5 * L_nm - x0, -0.5 * L_nm - x0)
+    else:
+        raise ValueError(f"unknown cap selector {cap!r}")
+
+    dx_fs = dx_nm / C_NM_PER_FS                         # signed cap offset in light-fs
+    t1 = np.abs(dx_fs) / float(vg)
     s = t1 + float(delta_fs)
-    v2 = float(v) ** 2
-    vg2 = float(vg) ** 2
-    disc = v2 * s * s + (1.0 - v2) * vg2 * t1 * t1
-    t2 = (v2 * s + np.sqrt(np.maximum(disc, 0.0))) / (1.0 - v2)
+    vv = float(v)
+    v2 = vv * vv
+    sin_th = float(np.sin(np.deg2rad(float(theta_deg))))
+
+    # (1 - v^2) t2^2 - 2 v (v s - dx sin_th) t2 - (dx^2 - 2 dx v sin_th s + v^2 s^2) = 0
+    b_half = vv * (vv * s - dx_fs * sin_th)
+    c_term = dx_fs * dx_fs - 2.0 * dx_fs * vv * sin_th * s + v2 * s * s
+    disc = b_half * b_half + (1.0 - v2) * c_term
+    t2 = (b_half + np.sqrt(np.maximum(disc, 0.0))) / (1.0 - v2)
     return s + t2, t1, t2
 
 

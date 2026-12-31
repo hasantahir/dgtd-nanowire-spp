@@ -303,7 +303,7 @@ def make_rhs(op, phys):
 def main(mesh_path, total_fs, outdir, snap_every_fs, cfl, clip_pct,
          t_center_fs=T_CENTER_FS, ramp_fs=RAMP_FS, plane_y=PLANE_Y,
          plane_dh=PLANE_DH, profile=SRC_PROFILE,
-         x0=SRC_X0, y0=None, b=SRC_B, v=SRC_V,
+         x0=SRC_X0, y0=None, b=SRC_B, v=SRC_V, theta_deg=0.0,
          R_wire=R_WIRE, L_wire=L_WIRE, order=ORDER, nodes="warp-blend", fp32=FP32,
          bc="silver-muller", absorber="pml", pml_nm=PML_NM,
          pml_sigma=PML_SIGMA_MAX, pml_alpha=PML_ALPHA,
@@ -454,7 +454,7 @@ def main(mesh_path, total_fs, outdir, snap_every_fs, cfl, clip_pct,
         xm=x[:K_metal], ym=y[:K_metal], zm=z[:K_metal],
         v=v, x0=x0, y0=y0, sigma=SIGMA_E, q=Q_AMP,
         t_center=t_center_fs * c_phys, ramp_len=ramp_fs * c_phys,
-        profile=profile, erf=_erf,
+        profile=profile, theta_deg=theta_deg, erf=_erf,
     )
     ws = FastDGTDWorkspace(
         op_np, K_metal=K_metal, K_phys=K_phys, wp2=WP2, gamma=GAMMA,
@@ -478,12 +478,25 @@ def main(mesh_path, total_fs, outdir, snap_every_fs, cfl, clip_pct,
                   "outside the mesh and read as 0", flush=True)
         return s_
 
-    # ---- EELS: Ez along the ELECTRON TRAJECTORY strictly inside the PHYSICAL
-    # domain (excluding the PML so absorber damping never contaminates Gamma_EELS)
+    # ---- EELS: longitudinal field E_par = v_hat . E_ind along the ELECTRON
+    # TRAJECTORY strictly inside the PHYSICAL domain (excluding the PML so
+    # absorber damping never contaminates Gamma_EELS). Supports oblique tilt
+    # theta_deg in the xz-plane: r_e(s) = (x0 + s sin(theta), y0, s cos(theta)).
     NZ = 1024
-    zlim = max(100.0, hz - pml_nm)
-    z_line = np.linspace(-zlim, zlim, NZ)
-    traj = np.stack([np.full(NZ, x0), np.full(NZ, y0), z_line], axis=1)
+    th_rad = np.deg2rad(float(theta_deg))
+    sin_th, cos_th = float(np.sin(th_rad)), float(np.cos(th_rad))
+    xlim_phys = max(100.0, hx - pml_nm)
+    zlim_phys = max(100.0, hz - pml_nm)
+    s_lo, s_hi = -1e9, 1e9
+    if abs(cos_th) > 1e-9:
+        s1, s2 = -zlim_phys / cos_th, zlim_phys / cos_th
+        s_lo, s_hi = max(s_lo, min(s1, s2)), min(s_hi, max(s1, s2))
+    if abs(sin_th) > 1e-9:
+        s1, s2 = (-xlim_phys - x0) / sin_th, (xlim_phys - x0) / sin_th
+        s_lo, s_hi = max(s_lo, min(s1, s2)), min(s_hi, max(s1, s2))
+    zlim = min(abs(s_lo), abs(s_hi)) if abs(sin_th) < 1e-9 else 0.5 * (s_hi - s_lo)
+    z_line = np.linspace(s_lo, s_hi, NZ)
+    traj = np.stack([x0 + z_line * sin_th, np.full(NZ, y0), z_line * cos_th], axis=1)
     traj_s = sampler(traj)
     nrec = nsteps // REC_EVERY + 1
     Ez_line = np.zeros((nrec, NZ), dtype=np.float32)
@@ -521,7 +534,8 @@ def main(mesh_path, total_fs, outdir, snap_every_fs, cfl, clip_pct,
                             x=gx, z=gz, y=plane_y)
 
     info = dict(t_center_fs=t_center_fs, ramp_fs=ramp_fs, v=v,
-                x0=x0, y0=y0, b=y0 - R_wire, sigma_e=SIGMA_E, profile=profile,
+                x0=x0, y0=y0, b=y0 - R_wire, theta_deg=float(theta_deg),
+                sigma_e=SIGMA_E, profile=profile,
                 order=order, nodes=nodes, fp32=bool(fp32),
                 mesh_order=2 if is_tet10 else 1,
                 n_curved_tets=int(is_curved.sum()),
@@ -570,15 +584,19 @@ def main(mesh_path, total_fs, outdir, snap_every_fs, cfl, clip_pct,
             ir = step // REC_EVERY
             nfill = ir + 1
             tarr[ir] = tnew
+            if abs(sin_th) < 1e-12:
+                e_par_traj = traj_s(ws.U[5])
+            else:
+                e_par_traj = DT(sin_th) * traj_s(ws.U[3]) + DT(cos_th) * traj_s(ws.U[5])
             if GPU:
-                Ez_line_buf[buf_count] = traj_s(ws.U[5])
+                Ez_line_buf[buf_count] = e_par_traj
                 Ew_line_buf[buf_count] = wire_s.magnitude(ws.U[3], ws.U[4], ws.U[5])
                 Ez_nf_buf[buf_count]   = nf_s(ws.U[5])[0]
                 buf_count += 1
                 if buf_count == PROBE_BUF:
                     _flush_probes()
             else:
-                Ez_line[ir] = traj_s(ws.U[5]).astype(np.float32)
+                Ez_line[ir] = e_par_traj.astype(np.float32)
                 Ew_line[ir] = wire_s.magnitude(ws.U[3], ws.U[4], ws.U[5]).astype(np.float32)
                 Ez_nf[ir]   = float(nf_s(ws.U[5])[0])
 
@@ -611,7 +629,7 @@ def main(mesh_path, total_fs, outdir, snap_every_fs, cfl, clip_pct,
 
     np.savez_compressed(os.path.join(outdir, "eels_line.npz"),
                         t=tarr[:nfill], z=z_line, Ez=Ez_line[:nfill],
-                        v=v, x0=x0, y0=y0,
+                        v=v, x0=x0, y0=y0, theta_deg=float(theta_deg),
                         t_center=t_center_fs * c_phys)
     np.savez_compressed(os.path.join(outdir, "wire_line.npz"),
                         t=tarr[:nfill], x=x_line, E=Ew_line[:nfill],
@@ -651,6 +669,8 @@ if __name__ == "__main__":
                     help="shortcut for --y0 0 (penetrating trajectory, excites bulk plasmon)")
     ap.add_argument("--v", type=float, default=SRC_V,
                     help="electron velocity in units of c (0.4 in paper Fig. 2-3)")
+    ap.add_argument("--theta-deg", type=float, default=0.0,
+                    help="oblique incidence angle in degrees in the xz-plane (0 = normal to wire)")
     ap.add_argument("--R", type=float, default=R_WIRE, help="nanowire radius in nm")
     ap.add_argument("--L", type=float, default=L_WIRE, help="nanowire total length in nm")
     ap.add_argument("--order", type=int, default=ORDER, help="DG polynomial order (3 or 4)")
@@ -678,7 +698,7 @@ if __name__ == "__main__":
     main(a.mesh, a.total_fs, a.outdir, a.snap_fs, a.cfl, a.clip_pct,
          t_center_fs=a.t_center, ramp_fs=a.ramp_fs, plane_y=a.plane_y,
          plane_dh=a.plane_dh, profile=a.source,
-         x0=a.x0, y0=y0_val, b=a.b, v=a.v,
+         x0=a.x0, y0=y0_val, b=a.b, v=a.v, theta_deg=a.theta_deg,
          R_wire=a.R, L_wire=a.L, order=a.order, nodes=a.nodes, fp32=a.fp32,
          bc=a.bc, absorber=a.absorber, pml_nm=a.pml_nm,
          pml_sigma=a.pml_sigma, pml_alpha=a.pml_alpha,

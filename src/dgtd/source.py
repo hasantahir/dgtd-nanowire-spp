@@ -47,25 +47,41 @@ def ramp_factor(t_sim, ramp_len):
 
 
 def make_incident_field(xm, ym, zm, *, v, x0, y0, sigma, q, t_center,
-                        ramp_len=0.0, profile="gaussian", xp=np, erf=None):
+                        ramp_len=0.0, profile="gaussian", theta_deg=0.0,
+                        xp=np, erf=None):
     """
     Returns E_inc(t_sim) -> (Ex, Ey, Ez) at the points (xm, ym, zm).
 
-    t_center : simulation time (nm/c) of closest approach (z_e = 0)
-    ramp_len : fade-in duration (nm/c) from t_sim = 0
-    profile  : "gaussian" (paper) or "plummer" (old regularisation)
+    Supports oblique incidence in the xz-plane tilted by angle `theta_deg`
+    from +z toward +x:
+        v_hat = (sin(theta), 0, cos(theta)),
+        r_e(t) = (x0 + s_e sin(theta), y0, s_e cos(theta)),  s_e = v (t - t_center).
+    Reduces identically to normal incidence along +z when theta_deg == 0.0.
+
+    t_center  : simulation time (nm/c) of closest approach (s_e = 0)
+    ramp_len  : fade-in duration (nm/c) from t_sim = 0
+    profile   : "gaussian" (paper) or "plummer" (old regularisation)
+    theta_deg : angle of incidence in degrees in the xz-plane (0 = normal)
     """
     if erf is None:
         from scipy.special import erf as _erf
         erf = _erf
     g = 1.0 / np.sqrt(1.0 - v * v)
-    dx = xm - x0
-    dy = ym - y0
-    rho2 = dx * dx + dy * dy
+    th = np.deg2rad(float(theta_deg))
+    sin_th = float(np.sin(th))
+    cos_th = float(np.cos(th))
 
-    dt = dx.dtype
+    dx0 = xm - x0
+    dy = ym - y0
+    dt = dx0.dtype
+    s_th = dt.type(sin_th) if hasattr(dt, 'type') else sin_th
+    c_th = dt.type(cos_th) if hasattr(dt, 'type') else cos_th
+
+    s_perp = dx0 * c_th - zm * s_th
+    s_par0 = dx0 * s_th + zm * c_th
+    rho2 = s_perp * s_perp + dy * dy
+
     g_val = dt.type(g) if hasattr(dt, 'type') else float(g)
-    sig_val = dt.type(sigma) if hasattr(dt, 'type') else float(sigma)
     inv_sig = dt.type(1.0 / sigma) if hasattr(dt, 'type') else float(1.0 / sigma)
     two_over_spi = dt.type(2.0 / SQRT_PI) if hasattr(dt, 'type') else float(2.0 / SQRT_PI)
     c_small = dt.type(4.0 / (3.0 * SQRT_PI * sigma ** 3)) if hasattr(dt, 'type') else float(4.0 / (3.0 * SQRT_PI * sigma ** 3))
@@ -74,11 +90,11 @@ def make_incident_field(xm, ym, zm, *, v, x0, y0, sigma, q, t_center,
     sig2 = dt.type(sigma * sigma)
 
     def E_inc(t_sim):
-        z_e = dt.type(v * (t_sim - t_center))
-        dz = zm - z_e
-        gdz = g_val * dz
+        s_e = dt.type(v * (t_sim - t_center))
+        s_par = s_par0 - s_e
+        gs = g_val * s_par
         if profile == "gaussian":
-            r2 = rho2 + gdz * gdz
+            r2 = rho2 + gs * gs
             r = xp.sqrt(r2)
             u = r * inv_sig
             erf_u = erf(u)
@@ -89,10 +105,14 @@ def make_incident_field(xm, ym, zm, *, v, x0, y0, sigma, q, t_center,
             small = u < u_thr
             coef = xp.where(small, c_small, f / xp.maximum(r2 * r, eps_r3))
         elif profile == "plummer":
-            coef = (rho2 + gdz * gdz + sig2) ** dt.type(-1.5)
+            coef = (rho2 + gs * gs + sig2) ** dt.type(-1.5)
         else:
             raise ValueError(f"unknown source profile {profile!r}")
         a = dt.type(q * g * ramp_factor(t_sim, ramp_len)) * coef
+        if sin_th == 0.0:
+            return a * dx0, a * dy, a * s_par
+        dx = s_perp * c_th + s_par * s_th
+        dz = -s_perp * s_th + s_par * c_th
         return a * dx, a * dy, a * dz
 
     return E_inc

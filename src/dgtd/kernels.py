@@ -326,17 +326,17 @@ def _get_cupy_kernels(cp):
     )
 
     _CUPY_KERNELS['drude_source'] = cp.ElementwiseKernel(
-        'T dx, T dy, T zm, T rho2, '
+        'T s_perp, T dy, T s_par0, T rho2, '
         'T Ex, T Ey, T Ez, T Jx, T Jy, T Jz, '
-        'T z_e, T g_val, T inv_sig, T sig2, T qg_ramp, T c_small, T eps_r3, '
-        'T wp2, T gam, int32 is_gaussian',
+        'T s_e, T sin_th, T cos_th, T g_val, T inv_sig, T sig2, T qg_ramp, '
+        'T c_small, T eps_r3, T wp2, T gam, int32 is_gaussian',
         'T dEx, T dEy, T dEz, T dJx, T dJy, T dJz',
         '''
-        T dz = zm - z_e;
-        T gdz = g_val * dz;
+        T s_par = s_par0 - s_e;
+        T gs = g_val * s_par;
         T coef;
         if (is_gaussian) {
-            T r2 = rho2 + gdz * gdz;
+            T r2 = rho2 + gs * gs;
             T r = sqrt(r2);
             T u = r * inv_sig;
             if (u < (T)1e-3) {
@@ -347,10 +347,12 @@ def _get_cupy_kernels(cp):
                 coef = f / (r3 > eps_r3 ? r3 : eps_r3);
             }
         } else {
-            T s = rho2 + gdz * gdz + sig2;
+            T s = rho2 + gs * gs + sig2;
             coef = (T)1 / (s * sqrt(s));
         }
         T a = qg_ramp * coef;
+        T dx = s_perp * cos_th + s_par * sin_th;
+        T dz = -s_perp * sin_th + s_par * cos_th;
         dJx = wp2 * (Ex + a * dx) - gam * Jx;
         dJy = wp2 * (Ey + a * dy) - gam * Jy;
         dJz = wp2 * (Ez + a * dz) - gam * Jz;
@@ -558,11 +560,17 @@ class FastDGTDWorkspace:
             v = float(src_params['v'])
             g = 1.0 / np.sqrt(1.0 - v * v)
             sig = float(src_params['sigma'])
-            dx = xm - dtype(src_params['x0'])
+            th = np.deg2rad(float(src_params.get('theta_deg', 0.0)))
+            sin_th = dtype(np.sin(th))
+            cos_th = dtype(np.cos(th))
+            dx0 = xm - dtype(src_params['x0'])
             dy = ym - dtype(src_params['y0'])
-            rho2 = dx * dx + dy * dy
+            s_perp = dx0 * cos_th - zm * sin_th
+            s_par0 = dx0 * sin_th + zm * cos_th
+            rho2 = s_perp * s_perp + dy * dy
             self.src = dict(
-                dx=dx, dy=dy, zm=zm, rho2=rho2,
+                s_perp=s_perp, dy=dy, s_par0=s_par0, rho2=rho2,
+                sin_th=sin_th, cos_th=cos_th,
                 v=v, q=float(src_params['q']),
                 t_center=float(src_params['t_center']),
                 ramp_len=float(src_params['ramp_len']),
@@ -730,20 +738,21 @@ class FastDGTDWorkspace:
         if self.src is not None and self.K_metal > 0:
             s = self.src
             km = self.K_metal
-            z_e = dt(s['v'] * (t_sim - s['t_center']))
+            s_e = dt(s['v'] * (t_sim - s['t_center']))
             qg_ramp = dt(s['q'] * float(s['g_val']) * ramp_factor(t_sim, s['ramp_len']))
             if self.is_cupy:
                 self.kernels['drude_source'](
-                    s['dx'], s['dy'], s['zm'], s['rho2'],
+                    s['s_perp'], s['dy'], s['s_par0'], s['rho2'],
                     self.U[3, :km], self.U[4, :km], self.U[5, :km],
                     self.J[0], self.J[1], self.J[2],
-                    z_e, s['g_val'], s['inv_sig'], s['sig2'], qg_ramp,
-                    s['c_small'], s['eps_r3'], self.wp2, self.gam, s['is_gaussian'],
+                    s_e, s['sin_th'], s['cos_th'], s['g_val'], s['inv_sig'],
+                    s['sig2'], qg_ramp, s['c_small'], s['eps_r3'],
+                    self.wp2, self.gam, s['is_gaussian'],
                     self.dU[3, :km], self.dU[4, :km], self.dU[5, :km],
                     self.dJ[0], self.dJ[1], self.dJ[2],
                 )
             else:
-                self._drude_source_numpy(z_e, qg_ramp)
+                self._drude_source_numpy(s_e, qg_ramp)
 
         # 6. Absorbing boundary layer on contiguous slice [K_phys : K]
         if self.P is not None and self.K_pml > 0:
@@ -954,14 +963,14 @@ class FastDGTDWorkspace:
         self.dU[4] = -cHy + self.lift_buf[4]
         self.dU[5] = -cHz + self.lift_buf[5]
 
-    def _drude_source_numpy(self, z_e, qg_ramp):
+    def _drude_source_numpy(self, s_e, qg_ramp):
         s = self.src
         dt = self.dtype
         km = self.K_metal
-        dz = s['zm'] - z_e
-        gdz = s['g_val'] * dz
+        s_par = s['s_par0'] - s_e
+        gs = s['g_val'] * s_par
         if s['is_gaussian']:
-            r2 = s['rho2'] + gdz * gdz
+            r2 = s['rho2'] + gs * gs
             r = np.sqrt(r2)
             u = r * s['inv_sig']
             erf_u = s['erf'](u).astype(dt, copy=False)
@@ -969,9 +978,11 @@ class FastDGTDWorkspace:
             coef = np.where(u < dt(1e-3), s['c_small'],
                             f / np.maximum(r2 * r, s['eps_r3']))
         else:
-            coef = (s['rho2'] + gdz * gdz + s['sig2']) ** dt(-1.5)
+            coef = (s['rho2'] + gs * gs + s['sig2']) ** dt(-1.5)
         a = qg_ramp * coef
-        self.dJ[0] = self.wp2 * (self.U[3, :km] + a * s['dx']) - self.gam * self.J[0]
+        dx = s['s_perp'] * s['cos_th'] + s_par * s['sin_th']
+        dz = -s['s_perp'] * s['sin_th'] + s_par * s['cos_th']
+        self.dJ[0] = self.wp2 * (self.U[3, :km] + a * dx)      - self.gam * self.J[0]
         self.dJ[1] = self.wp2 * (self.U[4, :km] + a * s['dy']) - self.gam * self.J[1]
         self.dJ[2] = self.wp2 * (self.U[5, :km] + a * dz)      - self.gam * self.J[2]
         self.dU[3, :km] -= self.J[0]
